@@ -16,6 +16,8 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
     private var cachedFriendLink = ""
     private var mainWindow: NSWindow?
     private var refreshTimer: Timer?
+    private var automaticUpdateTask: Task<Void, Never>?
+    private var availableRelease: ReleaseInfo?
     private var refreshTask: Task<Void, Never>?
     private var refreshPending = false
     private var serviceTask: Task<Void, Never>?
@@ -50,6 +52,7 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
     override init() {
         super.init()
         model.serviceOnline = false
+        model.appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         configureActions()
     }
 
@@ -75,6 +78,20 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         }
         RunLoop.main.add(timer, forMode: .common)
         refreshTimer = timer
+
+        if !model.appVersion.isEmpty {
+            automaticUpdateTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .seconds(5))
+                    while self != nil && !Task.isCancelled {
+                        await self?.checkForUpdates()
+                        try await Task.sleep(for: .seconds(24 * 60 * 60))
+                    }
+                } catch {
+                    return
+                }
+            }
+        }
 
         showMainWindow()
         let startup = setServiceRunning(true)
@@ -551,8 +568,61 @@ extension AppController {
         actions.setLaunchAtLogin = { [weak self] enabled in
             self?.perform("无法更改登录时启动设置。") { app in try app.setLaunchAtLogin(enabled) }
         }
+        actions.checkForUpdates = { [weak self] in
+            Task { await self?.checkForUpdates() }
+        }
+        actions.installUpdate = { [weak self] in
+            Task { await self?.installUpdate() }
+        }
         actions.quit = { [weak self] in self?.quit() }
         model.actions = actions
+    }
+
+    private func checkForUpdates() async {
+        guard !isQuitting, model.updateState != .checking, model.updateState != .installing else { return }
+        model.updateState = .checking
+        do {
+            let release = try await Updater.latestRelease()
+            guard !isQuitting else { return }
+            if Updater.isNewer(release.version, than: model.appVersion) {
+                availableRelease = release
+                model.availableUpdate = AppUpdate(version: release.version, notes: release.notes, pageURL: release.pageURL)
+                model.updateState = .idle
+            } else {
+                markUpToDate()
+            }
+        } catch UpdateError.http(404) {
+            if !isQuitting { markUpToDate() }
+        } catch {
+            if !isQuitting { model.updateState = .failed("无法检查更新，请稍后重试。") }
+            logger.error("Update check failed: \(String(describing: error), privacy: .private)")
+        }
+    }
+
+    private func markUpToDate() {
+        availableRelease = nil
+        model.availableUpdate = nil
+        model.updateState = .upToDate
+    }
+
+    private func installUpdate() async {
+        guard !isQuitting, model.updateState != .checking, model.updateState != .installing,
+              let release = availableRelease else { return }
+        let app = Bundle.main.bundleURL
+        guard app.pathExtension == "app" else {
+            NSWorkspace.shared.open(release.pageURL)
+            return
+        }
+        model.updateState = .installing
+        do {
+            try await Updater.install(release, replacing: app)
+            quit()
+        } catch {
+            guard !isQuitting else { return }
+            model.updateState = .failed("自动更新失败，请手动下载。")
+            logger.error("Update installation failed: \(String(describing: error), privacy: .private)")
+            NSWorkspace.shared.open(release.pageURL)
+        }
     }
 
     private func chooseFolder(prompt: String) -> String? {
@@ -625,6 +695,7 @@ extension AppController {
         guard !isQuitting else { return }
         isQuitting = true
         refreshTimer?.invalidate()
+        automaticUpdateTask?.cancel()
         Task {
             await serviceTask?.value
             await node?.stop()
