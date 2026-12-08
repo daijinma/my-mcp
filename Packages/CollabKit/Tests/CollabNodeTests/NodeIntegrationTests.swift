@@ -445,3 +445,24 @@ private final class ChangeFlag: @unchecked Sendable {
         #expect(try await pair.a.core.activeGrants().first?.aiTool == "good-cli")
     }
 }
+
+/// Bob starts a new topic with Alice: his next ask carries it over the peer API, so Alice's AI starts fresh too.
+@Test func newTopicTravelsToThePeer() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, bob in
+        let first = try await pair.b.ask(contactID: alice, sessionID: "s", project: "main", question: "Old?")
+        try await until { try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).count == 1 }
+        let old = try #require(try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).first)
+        _ = try await pair.a.core.decide(requestID: old.id, .allowAlways, channel: .gui)
+        _ = try await pair.a.core.answer(requestID: old.id, body: "Old answer.", sources: [], author: .executor)
+        try await until { try await pair.b.core.request(first.id).status == .sent }
+
+        try await pair.b.core.startNewTopic(contactID: alice)
+        let fresh = try await pair.b.ask(contactID: alice, sessionID: "s", project: "main", question: "New?")
+        #expect(fresh.newTopic == true)
+        try await until { try await pair.a.core.requests(direction: .incoming, status: nil).count == 2 }
+        let received = try #require(try await pair.a.core.requests(direction: .incoming, status: nil).first)
+        #expect(received.newTopic == true && received.question == "New?")
+        #expect(try await pair.a.core.history(contactID: bob, before: received.id).isEmpty)
+    }
+}

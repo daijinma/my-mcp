@@ -170,15 +170,16 @@ public struct Request: Codable, Equatable, Identifiable, Sendable {
     public var remoteID: String?        // outgoing: the ID the peer assigned
     public var folderPath: String?      // incoming: local folder assigned by owner (overrides project lookup)
     public var aiTool: String?          // incoming: local AI tool ID chosen by owner ("manual" = no auto-reply)
+    public var newTopic: Bool?          // true: this ask starts a new conversation topic with the friend
     public init(id: String, direction: Direction, contactID: String, sessionID: String, project: String,
                 question: String, status: RequestStatus, grantID: String? = nil, createdAt: Date, expiresAt: Date,
                 clientRequestID: String? = nil, remoteID: String? = nil,
-                folderPath: String? = nil, aiTool: String? = nil) {
+                folderPath: String? = nil, aiTool: String? = nil, newTopic: Bool? = nil) {
         self.id = id; self.direction = direction; self.contactID = contactID; self.sessionID = sessionID
         self.project = project; self.question = question; self.status = status; self.grantID = grantID
         self.createdAt = createdAt; self.expiresAt = expiresAt
         self.clientRequestID = clientRequestID; self.remoteID = remoteID
-        self.folderPath = folderPath; self.aiTool = aiTool
+        self.folderPath = folderPath; self.aiTool = aiTool; self.newTopic = newTopic
     }
 }
 

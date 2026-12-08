@@ -1,5 +1,19 @@
 import SwiftUI
 
+/// Menu bar icon: tray / tray.full / tray.slash (stopped), plus the number of things waiting for the owner.
+public struct MenuBarLabel: View {
+    let model: InboxModel
+    public init(model: InboxModel) { self.model = model }
+
+    public var body: some View {
+        let count = model.attentionCount
+        HStack(spacing: 2) {
+            Image(systemName: !model.serviceOnline ? "tray.slash" : count > 0 ? "tray.full" : "tray")
+            if count > 0 { Text("\(count)") }
+        }
+    }
+}
+
 /// Compact launcher for the MyMCP menu bar extra.
 public struct MenuBarRoot: View {
     @Bindable var model: InboxModel
@@ -78,7 +92,7 @@ public struct MenuBarRoot: View {
 
     private var pendingItems: some View {
         let requests = model.pendingContacts
-        let waitingFriends = model.activeContacts.filter { model.waitingCount($0.id) > 0 }
+        let waitingFriends = model.activeContacts.filter { model.waitingCount($0.id) + model.unreadCount($0.id) > 0 }
 
         return VStack(alignment: .leading, spacing: 6) {
             if requests.isEmpty && waitingFriends.isEmpty {
@@ -114,7 +128,7 @@ public struct MenuBarRoot: View {
                     model.actions.openMainWindow()
                 } label: {
                     HStack {
-                        Text("\(contact.name) · \(model.waitingCount(contact.id)) 条待处理")
+                        Text("\(contact.name) · \(summary(contact.id))")
                             .font(.callout)
                             .lineLimit(1)
                         Spacer(minLength: 4)
@@ -128,6 +142,12 @@ public struct MenuBarRoot: View {
                 .buttonStyle(.plain)
             }
         }
+    }
+
+    private func summary(_ contactID: String) -> String {
+        let waiting = model.waitingCount(contactID), unread = model.unreadCount(contactID)
+        return [waiting > 0 ? "\(waiting) 条待处理" : nil, unread > 0 ? "\(unread) 条新回复" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
     }
 
     private var footer: some View {

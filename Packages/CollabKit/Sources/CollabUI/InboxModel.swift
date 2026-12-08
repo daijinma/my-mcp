@@ -12,12 +12,16 @@ public struct NearbyPeer: Identifiable, Equatable, Hashable, Sendable {
 /// Owner actions. The app supplies real closures (Core / NodeHost); previews use no-ops.
 /// All are fire-and-forget; the app refreshes the model afterwards and reports errors through `model.lastError`.
 public struct InboxActions {
-    /// Deny / allow once / allow this session. For allowOnce and allowSession the UI also copies `prompt(requestID)`.
+    /// Deny / allow once / allow this session.
     public var decide: (_ requestID: String, _ decision: Decision) -> Void = { _, _ in }
     /// Approve/deny an incoming request with explicit local folder path and local AI tool choice ("manual" = copy prompt only).
     public var decideWithOptions: (_ requestID: String, _ decision: Decision, _ folderPath: String?, _ aiToolID: String?) -> Void = { _, _, _, _ in }
-    /// Prompt text for an allowed (processing) incoming request; empty if unknown.
-    public var prompt: (_ requestID: String) -> String = { _ in "" }
+    /// Copy the answer prompt of an allowed (processing) incoming request (with the conversation so far) to the clipboard.
+    public var copyPrompt: (_ requestID: String) -> Void = { _ in }
+    /// "新话题" with this friend: later answers on both sides stop seeing earlier exchanges.
+    public var startNewTopic: (_ contactID: String) -> Void = { _ in }
+    /// The owner has seen this friend's conversation: clear its unread replies.
+    public var markRead: (_ contactID: String) -> Void = { _ in }
     /// Owner types the answer instead of using an AI tool.
     public var replyManually: (_ requestID: String, _ text: String) -> Void = { _, _ in }
     /// Held reply (flagged by secret scan / out of scope): send as is, or reject.
@@ -116,6 +120,10 @@ public final class InboxModel {
     public var replyDefaults = ReplyDefaults()
     public var mcpClients: [MCPClientStatus] = []
     public var collabBinaryPath = ""
+    /// Start of the current topic per friend (contact ID → date); the conversation shows a divider there.
+    public var topicStarts: [String: Date] = [:]
+    /// Outgoing request IDs whose reply arrived since the owner last looked at that friend's conversation.
+    public var unreadReplies: Set<String> = []
     /// Running app version (CFBundleShortVersionString); empty when run outside a bundle.
     public var appVersion = ""
     public var availableUpdate: AppUpdate?
@@ -130,6 +138,17 @@ public final class InboxModel {
     /// Incoming requests waiting for me (awaitingApproval + held) for one contact.
     public func waitingCount(_ contactID: String) -> Int {
         incoming.filter { $0.contactID == contactID && ($0.status == .awaitingApproval || $0.status == .held) }.count
+    }
+
+    public func unreadCount(_ contactID: String) -> Int {
+        outgoing.filter { $0.contactID == contactID && unreadReplies.contains($0.id) }.count
+    }
+
+    /// Menu bar and Dock badge: friend requests + questions/held replies waiting for me + unread replies.
+    public var attentionCount: Int {
+        contacts.filter { $0.status == .pending }.count
+            + incoming.filter { $0.status == .awaitingApproval || $0.status == .held }.count
+            + outgoing.filter { unreadReplies.contains($0.id) }.count
     }
 
     public func aiToolTitle(_ id: String?) -> String {

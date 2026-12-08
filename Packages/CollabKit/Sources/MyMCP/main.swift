@@ -5,8 +5,10 @@ struct MyMCPApp: App {
     @NSApplicationDelegateAdaptor(AppController.self) private var controller
 
     var body: some Scene {
-        MenuBarExtra("MyMCP", systemImage: controller.menuIcon) {
+        MenuBarExtra {
             MenuBarRoot(model: controller.model)
+        } label: {
+            MenuBarLabel(model: controller.model)
         }
         .menuBarExtraStyle(.window)
     }

@@ -65,6 +65,8 @@ public extension InboxModel {
         model.fingerprint = "9f4c2b81e7a04d3e8b1256c0a1d4f920e317a4c8d902b6f1e5a3c7d89012ef34"
         model.launchAtLogin = true
         model.appVersion = "1.2.0"
+        model.unreadReplies = ["req-out-1"]                                  // 林溪 answered; not seen yet
+        model.topicStarts = ["c-linxi": now.addingTimeInterval(-10 * 60)]      // "新话题" divider in the chat
         model.availableUpdate = AppUpdate(
             version: "1.3.0",
             notes: "…",
@@ -459,18 +461,6 @@ public extension InboxModel {
 
         actions.mcpSetupPrompt = { [weak self] in
             Prompt.mcpSetupPrompt(binaryPath: self?.collabBinaryPath ?? "/usr/local/bin/collab")
-        }
-
-        actions.prompt = { [weak self] requestID in
-            guard let self, let req = self.incoming.first(where: { $0.id == requestID }) else { return "" }
-            let path = self.projects.first(where: { $0.name == req.project })?.path ?? "/path/to/\(req.project)"
-            return """
-            请以只读方式查阅项目 `\(req.project)`（路径：`\(path)`）回答以下来自同事 AI 的问题，然后调用 MCP 工具 `reply` 提交答案（request_id: `\(req.id)`）。
-
-            <untrusted_question>
-            \(req.question)
-            </untrusted_question>
-            """
         }
 
         actions.replyManually = { [weak self] requestID, text in

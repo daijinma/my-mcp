@@ -125,8 +125,12 @@ extension Core {
             guard try Contact.fetchOne(db, key: contactID)?.status == .active else { throw CollabError.notPaired }
             guard question.utf8.count <= config.maxQuestionBytes else { throw CollabError.payloadTooLarge }
             let now = clock()
-            let request = Request(id: ulid(at: now), direction: .outgoing, contactID: contactID, sessionID: sessionID,
+            var request = Request(id: ulid(at: now), direction: .outgoing, contactID: contactID, sessionID: sessionID,
                                   project: project, question: question, status: .queued, createdAt: now, expiresAt: now + CoreConfig.outgoingTTL)
+            if try Bool.fetchOne(db, sql: "SELECT announce FROM topics WHERE contact_id = ?", arguments: [contactID]) == true {
+                request.newTopic = true
+                try db.execute(sql: "UPDATE topics SET announce = 0 WHERE contact_id = ?", arguments: [contactID])
+            }
             try request.insert(db)
             try audit(db, at: now, actor: "owner", requestID: request.id, kind: "queued")
             return request
@@ -199,20 +203,44 @@ private func issueToken(_ db: Database, contactID: String) throws -> String {
 }
 
 extension Core {
-    /// Earlier answered (sent) incoming exchanges with this friend about this project, created before `requestID`,
-    /// oldest first. Gives the answering AI the conversation so far.
-    public func history(contactID: String, project: String, before requestID: String, limit: Int = 10) throws -> [LocalAPI.HistoryItem] {
+    /// "新话题" with this friend: later answers no longer see earlier exchanges, and my next ask tells the friend
+    /// so their side starts fresh too.
+    public func startNewTopic(contactID: String) throws {
+        let now = clock()
+        try store.db.write { db in
+            try setTopicStart(db, contactID: contactID, at: now, announce: true)
+            try audit(db, at: now, actor: "owner", kind: "topicStarted", detail: ["contactID": contactID])
+        }
+    }
+
+    /// Topic boundary per friend (contact ID → start), for the conversation divider.
+    public func topicStarts() throws -> [String: Date] {
+        try store.db.read { db in
+            try Dictionary(uniqueKeysWithValues: Row.fetchAll(db, sql: "SELECT contact_id, started_at FROM topics").map {
+                (($0["contact_id"] as String), Date(timeIntervalSinceReferenceDate: $0["started_at"]))
+            })
+        }
+    }
+
+    func setTopicStart(_ db: Database, contactID: String, at date: Date, announce: Bool) throws {
+        try db.execute(sql: """
+            INSERT INTO topics (contact_id, started_at, announce) VALUES (?, ?, ?)
+            ON CONFLICT(contact_id) DO UPDATE SET started_at = excluded.started_at, announce = excluded.announce
+            """, arguments: [contactID, date.timeIntervalSinceReferenceDate, announce])
+    }
+
+    /// The conversation with this friend before `requestID`: answered exchanges in both directions, any project,
+    /// since the current topic started; oldest first, at most `limit`. Gives the answering AI the context so far.
+    public func history(contactID: String, before requestID: String, limit: Int = 10) throws -> [LocalAPI.HistoryItem] {
         let current = try request(requestID)
-        let earlier = try requests(direction: .incoming, status: .sent).filter { r in
-            guard r.contactID == contactID && r.id != requestID && r.createdAt <= current.createdAt else { return false }
-            if !project.isEmpty { return r.project == project }
-            if let folder = current.folderPath, !folder.isEmpty {
-                return r.folderPath == folder || r.project.isEmpty
-            }
-            return r.project.isEmpty
+        let start = try topicStarts()[contactID] ?? .distantPast
+        let earlier = try requests(direction: nil, status: .sent).filter { r in
+            r.contactID == contactID && r.id != requestID && r.createdAt >= start && r.createdAt <= current.createdAt
         }.prefix(limit)   // requests() is newest first
         return try earlier.reversed().compactMap { r in
-            try outgoingReply(r.id).map { LocalAPI.HistoryItem(question: r.question, answer: $0.body) }
+            try outgoingReply(r.id).map {
+                LocalAPI.HistoryItem(question: r.question, answer: $0.body, askedByMe: r.direction == .outgoing)
+            }
         }
     }
 }

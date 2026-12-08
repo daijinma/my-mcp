@@ -1,7 +1,19 @@
 # MyMCP (Collab Inbox) — Design
 
-Version: 1.2.0 · Date: 2026-12-08 · Status: Draft
+Version: 1.3.0 · Date: 2026-12-08 · Status: Draft
 Product name: **MyMCP** (`MyMCP.app`). Former working name 协作信箱 / `CollabInbox`.
+
+## 0b. Revision 1.3
+
+- **One conversation per friend** (supersedes 1.1 "same friend on the same project"). Answer prompts (auto reply, copied
+  prompt, MCP `list_incoming`) carry up to 10 answered exchanges with that friend in **both directions**, any project,
+  since the current topic started. Session IDs still only scope grants.
+- **新话题.** Sets the topic boundary for that friend (`topics` table). My next ask carries the optional `new_topic: true`
+  on `POST /v1/requests`, and the friend's node moves its boundary too, so both AIs start fresh. Older peers ignore it.
+- **Alerts.** Notifications for a new question, a friend request, a reply to my question, a held reply and an auto-reply
+  failure; clicking one opens that friend. Menu bar icon shows a count and the Dock a badge: friend requests + questions
+  and held replies waiting for me + unread replies. A reply is unread until its conversation is shown in the key window.
+  Seen/unread state is in memory; items from before launch count as read.
 
 ## 0a. Revision 1.2
 

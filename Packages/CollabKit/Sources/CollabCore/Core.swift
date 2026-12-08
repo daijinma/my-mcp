@@ -64,7 +64,7 @@ public actor Core {
     /// open non-terminal requests per contact (rateLimited). Then Policy.evaluate → processing (grant touched) or
     /// awaitingApproval. A session over its hourly rate limit gets awaitingApproval instead of auto.
     public func receive(contactID: String, sessionID: String, project: String, question: String,
-                        clientRequestID: String? = nil) throws -> Request {
+                        clientRequestID: String? = nil, newTopic: Bool = false) throws -> Request {
         let now = clock()
         return try store.db.write { db in
             guard try Contact.fetchOne(db, key: contactID)?.status == .active else { throw CollabError.notPaired }
@@ -84,7 +84,9 @@ public actor Core {
 
             var request = Request(id: ulid(at: now), direction: .incoming, contactID: contactID, sessionID: sessionID,
                                   project: project, question: question, status: .received, createdAt: now,
-                                  expiresAt: now + config.approvalTTL, clientRequestID: clientRequestID)
+                                  expiresAt: now + config.approvalTTL, clientRequestID: clientRequestID,
+                                  newTopic: newTopic ? true : nil)
+            if newTopic { try setTopicStart(db, contactID: contactID, at: now, announce: false) }
             let grants = try Grant
                 .filter(Column("contact_id") == contactID && Column("revoked_at") == nil)
                 .order(Column("created_at").desc, Column("rowid").desc)

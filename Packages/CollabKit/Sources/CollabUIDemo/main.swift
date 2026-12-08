@@ -19,6 +19,7 @@ private func runSnapshots(outputDirPath: String) throws {
     let offlineModel = InboxModel.previewOffline
 
     let specs: [(filename: String, view: AnyView)] = [
+        ("ui-menubar-label.png", AnyView(MenuBarLabel(model: previewModel).padding(6))),
         ("ui-popover.png", AnyView(MenuBarRoot(model: previewModel, snapshotRender: true))),
         ("ui-popover-empty.png", AnyView(MenuBarRoot(model: emptyModel, snapshotRender: true))),
         ("ui-popover-offline.png", AnyView(MenuBarRoot(model: offlineModel, snapshotRender: true))),

@@ -399,9 +399,60 @@ func sessionHoldsUnsafeDrafts(_ item: (String, [DraftFlag])) async throws {
     _ = try await f.core.answer(requestID: first.id, body: "Use JWT.", sources: [], author: .executor)
     f.clock.advance(1)
     let second = try await f.receive()
-    let history = try await f.core.history(contactID: f.peer.id, project: f.project.name, before: second.id)
+    let history = try await f.core.history(contactID: f.peer.id, before: second.id)
     #expect(history == [LocalAPI.HistoryItem(question: "How?", answer: "Use JWT.")])
-    #expect(Prompt.autoAnswer(request: second, from: "Peer", projectPath: "/repo", history: history).contains("A: Use JWT."))
+    #expect(Prompt.autoAnswer(request: second, from: "Peer", projectPath: "/repo", history: history).contains("Use JWT."))
+}
+
+/// One conversation per friend: both directions, oldest first, any project.
+@Test func historyMergesBothDirections() async throws {
+    let f = try await Fixture()
+    let theirs = try await f.start(.allowAlways)
+    _ = try await f.core.answer(requestID: theirs.id, body: "Use JWT.", sources: [], author: .executor)
+    f.clock.advance(1)
+    let mine = try await f.core.createOutgoing(contactID: f.peer.id, sessionID: "gui", project: "remote", question: "Which port?")
+    try await f.core.markSubmitted(mine.id, remoteID: "r1", status: .processing)
+    try await f.core.updateOutgoing(mine.id, status: .sent, reply: Reply(requestID: "r1", body: "8443", sources: [],
+                                                                         sha256: "x", mode: .reviewed, sentAt: f.clock.now()))
+    f.clock.advance(1)
+    let next = try await f.receive()
+
+    let history = try await f.core.history(contactID: f.peer.id, before: next.id)
+    #expect(history == [LocalAPI.HistoryItem(question: "How?", answer: "Use JWT."),
+                        LocalAPI.HistoryItem(question: "Which port?", answer: "8443", askedByMe: true)])
+    let prompt = Prompt.autoAnswer(request: next, from: "Peer", projectPath: "/repo", history: history)
+    #expect(prompt.contains("Q (Peer): How?") && prompt.contains("Q (me): Which port?") && prompt.contains("A (Peer): 8443"))
+}
+
+/// "新话题": earlier exchanges drop out of the context, and only the next outgoing ask tells the friend.
+@Test func newTopicResetsHistoryAndIsAnnouncedOnce() async throws {
+    let f = try await Fixture()
+    let old = try await f.start(.allowAlways)
+    _ = try await f.core.answer(requestID: old.id, body: "Use JWT.", sources: [], author: .executor)
+    f.clock.advance(1)
+    try await f.core.startNewTopic(contactID: f.peer.id)
+    #expect(try await f.core.topicStarts()[f.peer.id] == f.clock.now())
+    f.clock.advance(1)
+    let next = try await f.receive()
+    #expect(try await f.core.history(contactID: f.peer.id, before: next.id).isEmpty)
+
+    let first = try await f.core.createOutgoing(contactID: f.peer.id, sessionID: "gui", project: "", question: "A?")
+    let second = try await f.core.createOutgoing(contactID: f.peer.id, sessionID: "gui", project: "", question: "B?")
+    #expect(first.newTopic == true)
+    #expect(second.newTopic == nil)
+}
+
+/// The friend started a new topic: their next question moves my boundary too, so my AI starts fresh as well.
+@Test func incomingNewTopicResetsMyHistory() async throws {
+    let f = try await Fixture()
+    let old = try await f.start(.allowAlways)
+    _ = try await f.core.answer(requestID: old.id, body: "Use JWT.", sources: [], author: .executor)
+    f.clock.advance(1)
+    let fresh = try await f.core.receive(contactID: f.peer.id, sessionID: "s", project: f.project.name,
+                                         question: "New?", clientRequestID: "c1", newTopic: true)
+    #expect(fresh.newTopic == true)
+    #expect(try await f.core.history(contactID: f.peer.id, before: fresh.id).isEmpty)
+    #expect(try await f.core.topicStarts()[f.peer.id] == fresh.createdAt)
 }
 
 @Test func generalQuestionWithoutProjectAndTodayGrantWithFolderAndTool() async throws {

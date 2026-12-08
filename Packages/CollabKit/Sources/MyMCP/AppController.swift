@@ -30,6 +30,9 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
     private var seededNotifications = false
     private var seenRequests: Set<String> = []
     private var seenFriendRequests: Set<String> = []
+    private var seenReplies: Set<String> = []       // outgoing requests whose reply was already announced
+    private var seenHeld: Set<String> = []
+    private var seenFailures: Set<String> = []      // auto-reply errors already announced (cleared when the error goes)
 
     private enum AppError: Error {
         case invalidArguments
@@ -54,11 +57,6 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         model.serviceOnline = false
         model.appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         configureActions()
-    }
-
-    var menuIcon: String {
-        guard model.serviceOnline else { return "tray.slash" }
-        return model.contacts.contains { model.waitingCount($0.id) > 0 } ? "tray.full" : "tray"
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -133,6 +131,17 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         [.banner, .list]
+    }
+
+    /// Clicking a notification opens the main window at that friend's conversation.
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
+    ) async {
+        let contactID = response.notification.request.content.userInfo["contactID"] as? String
+        await MainActor.run {
+            if let contactID { model.pendingSelection = .friend(contactID) }
+            showMainWindow()
+        }
     }
 
     private static func configuration(
@@ -218,10 +227,13 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         let node = try requireNode()
         if !seededNotifications {
             // Read the persisted baseline before opening the peer listener.
+            // ponytail: seen/unread sets live in memory; items from before launch count as read.
             let contacts = try await node.core.contacts()
-            let requests = try await node.core.requests(direction: .incoming, status: .awaitingApproval)
+            let requests = try await node.core.requests(direction: nil, status: nil)
             seenFriendRequests.formUnion(contacts.filter { $0.status == .pending }.map(\.id))
-            seenRequests.formUnion(requests.map(\.id))
+            seenRequests.formUnion(requests.filter { $0.direction == .incoming && $0.status == .awaitingApproval }.map(\.id))
+            seenReplies.formUnion(requests.filter { $0.direction == .outgoing && $0.status == .sent }.map(\.id))
+            seenHeld.formUnion(requests.filter { $0.direction == .incoming && $0.status == .held }.map(\.id))
             seededNotifications = true
         }
         await node.setOnChange { [weak self] in
@@ -323,15 +335,17 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
             model.heldDrafts = heldDrafts
             model.sessions = sessions
             model.projects = projects
+            model.topicStarts = try await core.topicStarts()
             if model.lastError == refreshError { model.lastError = nil }
-            notifyNewItems(incoming: incoming, contacts: contacts)
+            notifyNewItems(incoming: incoming, outgoing: outgoing, contacts: contacts)
+            updateBadge()
         } catch {
             if model.lastError == nil { model.lastError = refreshError }
             logger.error("Inbox refresh failed: \(String(describing: error), privacy: .private)")
         }
     }
 
-    private func notifyNewItems(incoming: [Request], contacts: [Contact]) {
+    private func notifyNewItems(incoming: [Request], outgoing: [Request], contacts: [Contact]) {
         guard seededNotifications, !isQuitting else { return }
 
         for request in incoming where request.status == .awaitingApproval {
@@ -339,23 +353,61 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
             let sender = model.contactName(request.contactID)
             let title = request.project.isEmpty ? "\(sender) 发来一条提问" : "\(sender) 问 \(request.project)"
             postNotification(
-                id: "approval-\(request.id)", title: title,
+                id: "approval-\(request.id)", contactID: request.contactID, title: title,
                 body: String(request.question.prefix(80))
             )
         }
+        for request in outgoing where request.status == .sent {
+            guard seenReplies.insert(request.id).inserted else { continue }
+            model.unreadReplies.insert(request.id)
+            postNotification(id: "reply-\(request.id)", contactID: request.contactID,
+                             title: "\(model.contactName(request.contactID)) 回复了你",
+                             body: String((model.replies[request.id]?.body ?? request.question).prefix(80)))
+        }
+        for request in incoming where request.status == .held {
+            guard seenHeld.insert(request.id).inserted else { continue }
+            postNotification(id: "held-\(request.id)", contactID: request.contactID, title: "回复已拦截，等你确认",
+                             body: "发给 \(model.contactName(request.contactID)) 的回复疑似含敏感信息或超出目录范围。")
+        }
+        let failing = Set(model.autoReplyErrors.keys)
+        seenFailures.formIntersection(failing)
+        for request in incoming where failing.contains(request.id) {
+            guard seenFailures.insert(request.id).inserted else { continue }
+            postNotification(id: "autofail-\(request.id)", contactID: request.contactID, title: "自动回复失败",
+                             body: String((model.autoReplyErrors[request.id] ?? "").prefix(80)))
+        }
         for contact in contacts where contact.status == .pending {
             guard seenFriendRequests.insert(contact.id).inserted else { continue }
-            postNotification(id: "friend-\(contact.id)", title: "\(contact.name) 请求添加好友",
+            postNotification(id: "friend-\(contact.id)", contactID: nil, title: "\(contact.name) 请求添加好友",
                              body: "在 MyMCP 中查看。")
         }
     }
 
-    private func postNotification(id: String, title: String, body: String) {
+    private func updateBadge() {
+        let count = model.attentionCount
+        NSApp.dockTile.badgeLabel = count > 0 ? "\(count)" : nil
+    }
+
+    private func copyPrompt(for requestID: String) async throws {
+        let node = try requireNode()
+        let request = try await node.core.request(requestID)
+        let folder = request.folderPath.flatMap { $0.isEmpty ? nil : $0 }
+            ?? model.projects.first(where: { $0.name == request.project })?.path
+        guard let folder else { return }
+        let history = try await node.core.history(contactID: request.contactID, before: requestID)
+        let prompt = Prompt.answer(request: request, from: model.contactName(request.contactID), projectPath: folder,
+                                   history: history)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+    }
+
+    private func postNotification(id: String, contactID: String?, title: String, body: String) {
         Task {
             guard await notificationAuthorization?.value == true, !isQuitting else { return }
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
+            if let contactID { content.userInfo = ["contactID": contactID] }
             do {
                 try await UNUserNotificationCenter.current().add(
                     UNNotificationRequest(identifier: id, content: content, trigger: nil)
@@ -402,33 +454,19 @@ extension AppController {
                                                folderPath: folderPath, aiTool: aiToolID)
                 await node.scheduleAutoReplies()
                 // Manual answer: copy the prompt only now, so it names the folder that was just approved.
-                if aiToolID == "manual", decision != .deny {
-                    await app.reloadModel()
-                    let prompt = app.model.actions.prompt(id)
-                    if !prompt.isEmpty {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(prompt, forType: .string)
-                    }
-                }
+                if aiToolID == "manual", decision != .deny { try await app.copyPrompt(for: id) }
             }
         }
-        actions.prompt = { [weak self] id in
-            guard let model = self?.model,
-                  let request = model.incoming.first(where: { $0.id == id }) else { return "" }
-            let projectPath: String?
-            if let folder = request.folderPath, !folder.isEmpty {
-                projectPath = folder
-            } else {
-                projectPath = model.projects.first(where: { $0.name == request.project })?.path
-            }
-            guard let projectPath else { return "" }
-            let history = model.incoming
-                .filter { $0.contactID == request.contactID && $0.project == request.project && $0.status == .sent
-                    && $0.id != request.id && $0.createdAt <= request.createdAt }
-                .prefix(10).reversed()
-                .compactMap { r in model.replies[r.id].map { LocalAPI.HistoryItem(question: r.question, answer: $0.body) } }
-            return Prompt.answer(request: request, from: model.contactName(request.contactID), projectPath: projectPath,
-                                 history: history)
+        actions.copyPrompt = { [weak self] id in
+            self?.perform("无法生成提示词。") { app in try await app.copyPrompt(for: id) }
+        }
+        actions.startNewTopic = { [weak self] contactID in
+            self?.perform("无法开始新话题。") { app in try await app.requireNode().core.startNewTopic(contactID: contactID) }
+        }
+        actions.markRead = { [weak self] contactID in
+            guard let self else { return }
+            model.unreadReplies.subtract(model.outgoing.filter { $0.contactID == contactID }.map(\.id))
+            updateBadge()
         }
         actions.replyManually = { [weak self] id, text in
             self?.perform("无法回复请求。") { app in

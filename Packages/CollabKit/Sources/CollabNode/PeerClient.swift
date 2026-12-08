@@ -76,7 +76,10 @@ enum PeerClient {
 struct FriendOffer: Codable { let name, address, fingerprint, token: String }
 struct Ticket: Codable { let id: String }
 struct FriendStatus: Codable { let status: String; let token: String? }
-struct Submission: Codable { let clientRequestId, sessionId, project, question: String }
+struct Submission: Codable {
+    let clientRequestId, sessionId, project, question: String
+    var newTopic: Bool? = nil   // optional, so older peers ignore it and older senders omit it
+}
 struct PeerStatus: Codable {
     let id: String
     let status: RequestStatus

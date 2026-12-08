@@ -298,6 +298,7 @@ private struct WorkspaceSidebar: View {
                 ForEach(model.activeContacts) { contact in
                     let isSelected = selection == .friend(contact.id)
                     let waiting = model.waitingCount(contact.id)
+                    let unread = model.unreadCount(contact.id)
                     let lastMsg = model.timeline(for: contact.id).last
 
                     Button {
@@ -316,13 +317,14 @@ private struct WorkspaceSidebar: View {
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 4)
-                            if waiting > 0 {
-                                Text("\(waiting)")
+                            if waiting + unread > 0 {
+                                // Red: something waits for my decision. Blue: only new replies to read.
+                                Text("\(waiting + unread)")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1.5)
-                                    .background(Color.red, in: Capsule())
+                                    .background(waiting > 0 ? Color.red : Color.blue, in: Capsule())
                             }
                         }
                         .padding(.horizontal, 8)
@@ -447,6 +449,7 @@ private struct FriendConversationPane: View {
     @Bindable var model: InboxModel
     let contactID: String
 
+    @Environment(\.controlActiveState) private var activeState
     @State private var askProject = ""
     @State private var askText = ""
     @State private var toastText: String?
@@ -461,6 +464,39 @@ private struct FriendConversationPane: View {
 
     private var timeline: [Request] {
         model.timeline(for: contactID)
+    }
+
+    /// First message of the current topic; the divider goes above it (or at the end if nothing came yet).
+    private var topicStart: (date: Date, firstID: String?)? {
+        model.topicStarts[contactID].map { start in (start, timeline.first { $0.createdAt >= start }?.id) }
+    }
+
+    private func topicDivider(_ date: Date) -> some View {
+        HStack(spacing: 8) {
+            VStack { Divider() }
+            Text("新话题 · \(UIFormat.relativeAgo(from: date))")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            VStack { Divider() }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func timelineRows(_ items: [Request]) -> some View {
+        ForEach(items) { req in
+            if let start = topicStart, start.firstID == req.id { topicDivider(start.date) }
+            timelineItem(req)
+                .id(req.id)
+        }
+        if let start = topicStart, start.firstID == nil, !items.isEmpty { topicDivider(start.date) }
+    }
+
+    /// Replies count as read once this conversation is on screen in the key window.
+    private func markReadIfVisible() {
+        guard !isSnapshotRender, activeState == .key, model.unreadCount(contactID) > 0 else { return }
+        model.actions.markRead(contactID)
     }
 
     var body: some View {
@@ -490,9 +526,7 @@ private struct FriendConversationPane: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay(alignment: .bottom) {
                         VStack(alignment: .leading, spacing: 12) {
-                            ForEach(timeline.suffix(3)) { req in
-                                timelineItem(req)
-                            }
+                            timelineRows(Array(timeline.suffix(3)))
                         }
                         .padding(16)
                     }
@@ -516,10 +550,7 @@ private struct FriendConversationPane: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 64)
                             } else {
-                                ForEach(timeline) { req in
-                                    timelineItem(req)
-                                        .id(req.id)
-                                }
+                                timelineRows(timeline)
                             }
                         }
                         .padding(16)
@@ -533,6 +564,9 @@ private struct FriendConversationPane: View {
             Divider()
             composerBar
         }
+        .onAppear(perform: markReadIfVisible)
+        .onChange(of: model.unreadCount(contactID)) { _, _ in markReadIfVisible() }
+        .onChange(of: activeState) { _, _ in markReadIfVisible() }
     }
 
     private func scrollToLatest(_ proxy: ScrollViewProxy) {
@@ -564,6 +598,18 @@ private struct FriendConversationPane: View {
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
+
+            Button {
+                model.actions.startNewTopic(contactID)
+                toastText = "已开始新话题，之前的对话不再带入 AI 上下文"
+            } label: {
+                Label("新话题", systemImage: "plus.bubble")
+                    .font(.caption)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(timeline.isEmpty)
+            .help("之后双方 AI 回答时不再带入之前的问答。你下次提问时，对方那边也会一起开始新话题。")
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
@@ -1300,11 +1346,8 @@ private struct WorkspaceIncomingCard: View {
     }
 
     private func copyPrompt() {
-        let prompt = model.actions.prompt(request.id)
-        if !prompt.isEmpty {
-            Pasteboard.copy(prompt)
-            onToast("提示词已复制，粘贴到 AI 工具中即可回复")
-        }
+        model.actions.copyPrompt(request.id)
+        onToast("提示词已复制，粘贴到 AI 工具中即可回复")
     }
 }
 

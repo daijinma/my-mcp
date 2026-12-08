@@ -125,6 +125,17 @@ public final class Store: Sendable {
                 ALTER TABLE grants ADD COLUMN ai_tool TEXT;
                 """)
         }
+        migrator.registerMigration("collab-v1.3") { db in
+            // One conversation per friend. started_at = "新话题" boundary; announce = tell the friend on my next ask.
+            try db.execute(sql: """
+                CREATE TABLE topics (
+                    contact_id TEXT NOT NULL PRIMARY KEY REFERENCES contacts(id) ON DELETE CASCADE,
+                    started_at REAL NOT NULL,
+                    announce INTEGER NOT NULL DEFAULT 0
+                );
+                ALTER TABLE requests ADD COLUMN new_topic INTEGER;
+                """)
+        }
         try migrator.migrate(db)
     }
 }
@@ -146,7 +157,7 @@ extension CollabRecord {
         "excludes": "excludes_json", "contactID": "contact_id", "sessionID": "session_id",
         "grantID": "grant_id", "createdAt": "created_at", "expiresAt": "expires_at",
         "clientRequestID": "client_request_id", "remoteID": "remote_id",
-        "folderPath": "folder_path", "aiTool": "ai_tool",
+        "folderPath": "folder_path", "aiTool": "ai_tool", "newTopic": "new_topic",
         "requestID": "request_id", "sources": "sources_json", "flags": "flags_json",
         "sentAt": "sent_at", "fetchedAt": "fetched_at", "idleTimeout": "idle_timeout_s",
         "lastUsedAt": "last_used_at", "revokedAt": "revoked_at", "contentSHA256": "content_sha256",

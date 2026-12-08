@@ -305,7 +305,7 @@ extension NodeHost {
                     throw AutoReplyRunner.Failure("文件夹不存在：\(cwd)")
                 }
                 let contact = try await contact(next.contactID)
-                let history = try await core.history(contactID: next.contactID, project: next.project, before: next.id)
+                let history = try await core.history(contactID: next.contactID, before: next.id)
                 let prompt = Prompt.autoAnswer(request: next, from: contact.name, projectPath: cwd, history: history)
                 let output = try await AutoReplyRunner.run(
                     shell: config.autoReplyShell, command: command, cwd: cwd,

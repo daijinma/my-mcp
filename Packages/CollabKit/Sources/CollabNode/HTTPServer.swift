@@ -134,7 +134,8 @@ extension NodeHost {
             let body = try LocalAPI.decoder.decode(Submission.self, from: data)
             guard !body.clientRequestId.isEmpty else { throw HTTPError(.badRequest) }
             var q = try await core.receive(contactID: peer.id, sessionID: body.sessionId, project: body.project,
-                                           question: body.question, clientRequestID: body.clientRequestId)
+                                           question: body.question, clientRequestID: body.clientRequestId,
+                                           newTopic: body.newTopic == true)
             if q.status == .awaitingApproval,
                replyDefaults.allowsAutoProcess(),
                let toolID = replyDefaults.toolID, !toolID.isEmpty, toolID != "manual",
@@ -229,7 +230,7 @@ extension NodeHost {
                     resolvedPath = projects.first(where: { $0.name == q.project && $0.exposed })?.path
                 }
                 guard let projectPath = resolvedPath else { continue }
-                let history = try await core.history(contactID: q.contactID, project: q.project, before: q.id)
+                let history = try await core.history(contactID: q.contactID, before: q.id)
                 items.append(.init(id: q.id, from: c.name, project: q.project, projectPath: projectPath, question: q.question,
                                    history: history.isEmpty ? nil : history))
             }
