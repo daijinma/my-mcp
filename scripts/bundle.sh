@@ -1,0 +1,53 @@
+#!/bin/zsh
+# Build CollabInbox.app (menu bar app + embedded `collab` CLI) into ./build.
+#   scripts/bundle.sh                 release build, signed with the first "Apple Development" identity
+#   SIGN_ID=- scripts/bundle.sh       ad-hoc signing
+#   BUNDLE_ID=com.example.collab ...  override the bundle identifier
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT=$PWD
+PKG=$ROOT/Packages/CollabKit
+APP=$ROOT/build/CollabInbox.app
+BUNDLE_ID=${BUNDLE_ID:-dev.collabinbox.app}
+VERSION=$(sed -n 's/^Version: \([0-9.]*\).*/\1/p' docs/design.md | head -1)
+SIGN_ID=${SIGN_ID:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development[^"]*\)".*/\1/p' | head -1)}
+SIGN_ID=${SIGN_ID:--}
+
+# ponytail: global git config sets safe.bareRepository=explicit, which breaks SwiftPM checkouts; scoped to this build only.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.bareRepository GIT_CONFIG_VALUE_0=all
+swift build -c release --package-path "$PKG" --product CollabInbox
+swift build -c release --package-path "$PKG" --product collab
+BIN=$(swift build -c release --package-path "$PKG" --show-bin-path)
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN/CollabInbox" "$APP/Contents/MacOS/CollabInbox"
+cp "$BIN/collab" "$APP/Contents/MacOS/collab"
+
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
+  <key>CFBundleName</key><string>CollabInbox</string>
+  <key>CFBundleDisplayName</key><string>协作信箱</string>
+  <key>CFBundleExecutable</key><string>CollabInbox</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>协作信箱需要访问局域网，以便同事的 Mac 找到你并发送问题。</string>
+  <key>NSBonjourServices</key><array><string>_collabinbox._tcp</string></array>
+  <key>CFBundleURLTypes</key><array><dict>
+    <key>CFBundleURLName</key><string>$BUNDLE_ID.link</string>
+    <key>CFBundleURLSchemes</key><array><string>collabinbox</string></array>
+  </dict></array>
+</dict></plist>
+PLIST
+
+codesign --force --options runtime --sign "$SIGN_ID" "$APP/Contents/MacOS/collab"
+codesign --force --options runtime --sign "$SIGN_ID" "$APP"
+codesign --verify --strict "$APP"
+echo "Built $APP (signed: $SIGN_ID)"
+echo "CLI: ln -sf '$APP/Contents/MacOS/collab' ~/.local/bin/collab"
