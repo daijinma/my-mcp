@@ -218,6 +218,7 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         guard let node else { return }
         let running = await node.isRunning
         model.serviceOnline = running
+        mainWindow?.title = model.myName.isEmpty ? "协作信箱" : "协作信箱 · \(model.myName)"
         model.fingerprint = node.fingerprint
         model.address = running ? await node.address : ""
         cachedFriendLink = running ? await node.myLink.url : ""
