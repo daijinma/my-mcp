@@ -14,9 +14,9 @@ public struct CoreConfig: Sendable {
 /// The single owner of state transitions and policy (docs/design.md §6). GUI, CLI, MCP and peers go through it.
 /// Every mutation appends an AuditEvent. Every status change goes through StateMachine.apply.
 public actor Core {
-    private let store: Store
-    private let config: CoreConfig
-    private let clock: @Sendable () -> Date
+    let store: Store
+    let config: CoreConfig
+    let clock: @Sendable () -> Date
 
     public init(store: Store, config: CoreConfig = .init(), clock: @escaping @Sendable () -> Date = { Date() }) {
         self.store = store
@@ -55,21 +55,26 @@ public actor Core {
     /// Validates: contact active (notPaired), project exists and exposed (outOfScope), question size (payloadTooLarge),
     /// open non-terminal requests per contact (rateLimited). Then Policy.evaluate → processing (grant touched) or
     /// awaitingApproval. A session over its hourly rate limit gets awaitingApproval instead of auto.
-    public func receive(contactID: String, sessionID: String, project: String, question: String) throws -> Request {
+    public func receive(contactID: String, sessionID: String, project: String, question: String,
+                        clientRequestID: String? = nil) throws -> Request {
         let now = clock()
         return try store.db.write { db in
             guard try Contact.fetchOne(db, key: contactID)?.status == .active else { throw CollabError.notPaired }
+            let incoming = Request.filter(Column("contact_id") == contactID && Column("direction") == Direction.incoming.rawValue)
+            if let clientRequestID, let existing = try incoming.filter(Column("client_request_id") == clientRequestID).fetchOne(db) {
+                return existing
+            }
             guard try Project.filter(Column("name") == project).fetchOne(db)?.exposed == true else {
                 throw CollabError.outOfScope
             }
             guard question.utf8.count <= config.maxQuestionBytes else { throw CollabError.payloadTooLarge }
-            let open = try Request.filter(Column("contact_id") == contactID)
+            let open = try incoming
                 .filter(Self.nonTerminal).fetchCount(db)
             guard open < config.maxOpenRequestsPerContact else { throw CollabError.rateLimited }
 
             var request = Request(id: ulid(at: now), direction: .incoming, contactID: contactID, sessionID: sessionID,
                                   project: project, question: question, status: .received, createdAt: now,
-                                  expiresAt: now + config.approvalTTL)
+                                  expiresAt: now + config.approvalTTL, clientRequestID: clientRequestID)
             let grants = try Grant
                 .filter(Column("contact_id") == contactID && Column("session_id") == sessionID &&
                         Column("project") == project && Column("revoked_at") == nil)
@@ -217,8 +222,7 @@ public actor Core {
 
     // MARK: Executor results
 
-    /// From processing: stores draft v1, then session grant + Policy.canAutoSend → sent (Reply mode .sessionAuto);
-    /// session grant otherwise → held; once grant → draftReady. Resets expiresAt to now + approvalTTL for review states.
+    /// Clean, authorized answers go directly to the requester. Other answers await owner review.
     public func deliverDraft(requestID: String, body: String, sources: [SourceRef], author: DraftAuthor,
                              flags: [DraftFlag]) throws -> Request {
         let now = clock()
@@ -226,9 +230,10 @@ public actor Core {
             var request = try requireRequest(db, id: requestID)
             let draft = makeDraft(requestID: requestID, version: 1, body: body, sources: sources,
                                   author: author, flags: flags, at: now)
-            var event = RequestEvent.draftForReview
-            if let grantID = request.grantID, let grant = try Grant.fetchOne(db, key: grantID), grant.kind == .session {
-                event = .hold
+            var event = RequestEvent.hold
+            var mode = ReplyMode.reviewed
+            if let grantID = request.grantID, let grant = try Grant.fetchOne(db, key: grantID) {
+                mode = grant.kind == .session ? .sessionAuto : .reviewed
                 if Policy.isActive(grant, at: now),
                    let project = try Project.filter(Column("name") == request.project).fetchOne(db), project.exposed,
                    try Contact.fetchOne(db, key: request.contactID)?.status == .active,
@@ -240,7 +245,7 @@ public actor Core {
             try request.apply(event)
             try draft.insert(db)
             if event == .autoSent {
-                try insertReply(db, draft: draft, mode: .sessionAuto, at: now)
+                try insertReply(db, draft: draft, mode: mode, at: now)
             } else {
                 request.expiresAt = now + config.approvalTTL
             }
@@ -267,11 +272,20 @@ public actor Core {
         let now = clock()
         return try store.db.write { db in
             let reviewStatuses: [RequestStatus] = [.awaitingApproval, .draftReady, .held]
-            let due = try Request.filter(reviewStatuses.map(\.rawValue).contains(Column("status")))
+            let incomingReview = Column("direction") == Direction.incoming.rawValue && reviewStatuses.map(\.rawValue).contains(Column("status"))
+            let outgoing = Column("direction") == Direction.outgoing.rawValue && Self.nonTerminal
+            let due = try Request.filter(incomingReview || outgoing)
                 .filter(Column("expires_at") <= now.timeIntervalSinceReferenceDate)
                 .order(Column("expires_at"), Column("id")).fetchAll(db)
             return try due.map {
-                try transition(db, request: $0, event: .timeout, at: now, actor: "system").id
+                if $0.direction == .outgoing {
+                    var request = $0
+                    request.status = try StateMachine.apply(outgoing: .expired, to: request)
+                    try request.update(db)
+                    try audit(db, at: now, actor: "system", requestID: request.id, kind: "timeout")
+                    return request.id
+                }
+                return try transition(db, request: $0, event: .timeout, at: now, actor: "system").id
             }
         }
     }
@@ -279,7 +293,10 @@ public actor Core {
     // MARK: Queries
 
     public func request(_ id: String) throws -> Request {
-        try store.db.read { try requireRequest($0, id: id) }
+        try store.db.read { db in
+            guard let request = try Request.fetchOne(db, key: id) else { throw CollabError.notFound }
+            return request
+        }
     }
 
     public func requests(direction: Direction?, status: RequestStatus?) throws -> [Request] {
@@ -350,7 +367,7 @@ private extension Request {
 }
 
 private func requireRequest(_ db: Database, id: String, contactID: String? = nil) throws -> Request {
-    guard let request = try Request.fetchOne(db, key: id),
+    guard let request = try Request.fetchOne(db, key: id), request.direction == .incoming,
           contactID == nil || request.contactID == contactID else { throw CollabError.notFound }
     return request
 }
@@ -372,7 +389,7 @@ private func grantUses(_ db: Database, grantID: String, since: Date) throws -> I
         FROM requests
         LEFT JOIN approvals ON approvals.request_id = requests.id AND approvals.stage = 'process'
             AND approvals.grant_id = requests.grant_id
-        WHERE requests.grant_id = ? AND COALESCE(approvals.decided_at, requests.created_at) > ?
+        WHERE requests.direction = 'in' AND requests.grant_id = ? AND COALESCE(approvals.decided_at, requests.created_at) > ?
         """, arguments: [grantID, since.timeIntervalSinceReferenceDate]) ?? 0
 }
 
@@ -399,7 +416,7 @@ private func auditTransition(_ db: Database, at now: Date, actor: String, reques
     try audit(db, at: now, actor: actor, requestID: request.id, kind: event.name, detail: detail)
 }
 
-private func audit(_ db: Database, at now: Date, actor: String, requestID: String? = nil, kind: String,
-                   detail: [String: String] = [:]) throws {
+func audit(_ db: Database, at now: Date, actor: String, requestID: String? = nil, kind: String,
+           detail: [String: String] = [:]) throws {
     try AuditEvent(at: now, actor: actor, requestID: requestID, kind: kind, detail: detail).insert(db)
 }

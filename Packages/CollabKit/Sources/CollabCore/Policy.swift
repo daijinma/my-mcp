@@ -19,10 +19,10 @@ public enum Policy {
             now.timeIntervalSince(grant.lastUsedAt) < grant.idleTimeout
     }
 
-    /// True only for a session grant whose draft has no flags and whose sources all sit inside the project
+    /// True when the draft has no flags and whose sources all sit inside the project
     /// (relative paths, no `..` escape, not matched by default or project excludes).
     public static func canAutoSend(_ draft: Draft, grant: Grant, project: Project) -> Bool {
-        grant.kind == .session && draft.flags.isEmpty && draft.sources.allSatisfy {
+        draft.flags.isEmpty && draft.sources.allSatisfy {
             guard let components = normalizedComponents($0.path) else { return false }
             return !matchesExcludes(components, project: project)
         }

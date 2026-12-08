@@ -108,6 +108,15 @@ public final class Store: Sendable {
                 );
                 """)
         }
+        migrator.registerMigration("collab-v1.1") { db in
+            try db.execute(sql: """
+                ALTER TABLE requests ADD COLUMN client_request_id TEXT;
+                ALTER TABLE requests ADD COLUMN remote_id TEXT;
+                ALTER TABLE contacts ADD COLUMN inbound_token_hash TEXT;
+                CREATE UNIQUE INDEX incoming_client_request ON requests(contact_id, client_request_id) WHERE direction = 'in';
+                CREATE UNIQUE INDEX contacts_token ON contacts(inbound_token_hash);
+                """)
+        }
         try migrator.migrate(db)
     }
 }
@@ -128,6 +137,7 @@ extension CollabRecord {
         "nodeID": "node_id", "directory": "directory_json", "lastSeenAt": "last_seen_at",
         "excludes": "excludes_json", "contactID": "contact_id", "sessionID": "session_id",
         "grantID": "grant_id", "createdAt": "created_at", "expiresAt": "expires_at",
+        "clientRequestID": "client_request_id", "remoteID": "remote_id",
         "requestID": "request_id", "sources": "sources_json", "flags": "flags_json",
         "sentAt": "sent_at", "fetchedAt": "fetched_at", "idleTimeout": "idle_timeout_s",
         "lastUsedAt": "last_used_at", "revokedAt": "revoked_at", "contentSHA256": "content_sha256",
@@ -170,5 +180,25 @@ extension ReplyMode: DatabaseValueConvertible {
     public static func fromDatabaseValue(_ dbValue: DatabaseValue) -> ReplyMode? {
         guard let value = String.fromDatabaseValue(dbValue) else { return nil }
         return value == "session_auto" ? .sessionAuto : ReplyMode(rawValue: value)
+    }
+}
+
+// Database callbacks run serially on the writer. Wake the UI only after a successful audited mutation.
+private final class AuditObserver: TransactionObserver {
+    let notify: @Sendable () -> Void
+    private var dirty = false
+    init(_ notify: @escaping @Sendable () -> Void) { self.notify = notify }
+    func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool { eventKind.tableName == "events" }
+    func databaseDidChange(with event: DatabaseEvent) { dirty = true }
+    func databaseDidRollback(_ db: Database) { dirty = false }
+    func databaseDidCommit(_ db: Database) {
+        if dirty { notify() }
+        dirty = false
+    }
+}
+
+extension Core {
+    package nonisolated func observeChanges(_ notify: @escaping @Sendable () -> Void) {
+        store.db.add(transactionObserver: AuditObserver(notify), extent: .databaseLifetime)
     }
 }
