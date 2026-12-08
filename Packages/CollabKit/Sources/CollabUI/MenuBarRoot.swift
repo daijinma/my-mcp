@@ -94,6 +94,11 @@ private struct FriendsListView: View {
                 Divider()
             }
 
+            if model.serviceOnline && !model.projects.contains(where: \.exposed) {
+                noProjectsBanner
+                Divider()
+            }
+
             PopoverScrollBody(maxHeight: model.serviceOnline ? 426 : 396) {
                 VStack(alignment: .leading, spacing: 14) {
                     if !model.pendingContacts.isEmpty {
@@ -249,6 +254,26 @@ private struct FriendsListView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(Color.red.opacity(0.07))
+    }
+
+    /// Without a shared project nobody can ask me anything; make that obvious and fixable in one click.
+    private var noProjectsBanner: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "folder.badge.plus")
+                .font(.caption)
+                .foregroundStyle(.orange)
+            Text("还没有共享项目，好友无法向你提问")
+                .font(.caption)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button("添加项目") { model.actions.addProject() }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .font(.caption.weight(.medium))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color.orange.opacity(0.10))
     }
 
     private var copiedBanner: some View {

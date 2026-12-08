@@ -66,6 +66,7 @@ struct FriendDetailView: View {
                 .padding(12)
             }
 
+            Spacer(minLength: 0)   // keeps the composer at the bottom when the list is short
             Divider()
             composer
         }
