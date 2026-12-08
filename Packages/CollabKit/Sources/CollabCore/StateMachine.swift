@@ -19,6 +19,12 @@ public enum RequestEvent: Equatable, Sendable {
 }
 
 public enum StateMachine {
+    /// The answering peer owns outgoing status transitions. Polls may skip intermediate states.
+    static func apply(outgoing status: RequestStatus, to request: Request) throws -> RequestStatus {
+        guard request.direction == .outgoing else { throw CollabError.notFound }
+        return request.status.isTerminal ? request.status : status
+    }
+
     /// Pure transition function. Throws `CollabError.invalidTransition(from:event:)` for anything not in §11.
     public static func apply(_ event: RequestEvent, to status: RequestStatus) throws -> RequestStatus {
         switch (status, event) {

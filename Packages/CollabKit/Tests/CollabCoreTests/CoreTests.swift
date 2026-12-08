@@ -57,9 +57,9 @@ private struct Fixture {
     let processing = try await fixture.start(.allowOnce)
     #expect(processing.status == .processing)
     #expect(try await fixture.receive().status == .awaitingApproval)
-    #expect(try await fixture.deliver(processing).status == .draftReady)
+    #expect(try await fixture.deliver(processing, flags: [.secret(pattern: "token")]).status == .held)
     let (pending, noReply) = try await core.fetch(requestID: processing.id, by: fixture.peer.id)
-    #expect(pending.status == .draftReady)
+    #expect(pending.status == .held)
     #expect(noReply == nil)
 
     let original = try #require(try await core.latestDraft(requestID: processing.id))
@@ -143,7 +143,7 @@ func sessionHoldsUnsafeDrafts(_ item: (String, [DraftFlag])) async throws {
     let session = try await fixture.start(.allowSession, session: "held")
     let running = try await fixture.start(.allowOnce, session: "running")
     fixture.clock.advance(30)
-    let review = try await fixture.deliver(once)
+    let review = try await fixture.deliver(once, flags: [.secret(pattern: "token")])
     let held = try await fixture.deliver(session, flags: [.secret(pattern: "token")])
     #expect(review.expiresAt == fixture.clock.now() + 60)
     #expect(held.expiresAt == review.expiresAt)
@@ -268,4 +268,112 @@ func sessionHoldsUnsafeDrafts(_ item: (String, [DraftFlag])) async throws {
     // A leftover reply or draft would fail the retried insert on a unique constraint.
     #expect(try await core.deliverDraft(requestID: request.id, body: "Answer", sources: [], author: .executor,
                                       flags: []).status == .sent)
+}
+
+@Test func allowOnceSendsCleanAnswerImmediately() async throws {
+    let fixture = try await Fixture()
+    let request = try await fixture.start(.allowOnce)
+    #expect(try await fixture.deliver(request).status == .sent)
+    let (_, reply) = try await fixture.core.fetch(requestID: request.id, by: fixture.peer.id)
+    #expect(reply?.mode == .reviewed)
+}
+
+@Test func friendLifecycleAndOutbox() async throws {
+    let f = try await Fixture()
+    let core = f.core
+    let pending = try await core.receiveFriendRequest(name: "New", address: "localhost:1", fingerprint: "fp")
+    #expect(pending.status == .pending)
+    let token = try await core.acceptFriend(pending.id)
+    #expect(try await core.authenticate(token: token)?.id == pending.id)
+    #expect(try await core.authenticate(token: "invalid") == nil)
+    #expect(try await core.receiveFriendRequest(name: "Different", address: "localhost:2", fingerprint: "fp").name == "New")
+    let (requested, issued) = try await core.addRequestedFriend(name: "Other", address: "localhost:1", fingerprint: "fp2")
+    #expect(try await core.authenticate(token: issued) == nil)
+    try await core.markFriendActive(requested.id)
+    try await core.updatePeer(requested.id, address: "localhost:2", directory: f.peer.directory, seenAt: f.clock.now())
+    let active = try #require(try await core.authenticate(token: issued))
+    #expect(active.address == "localhost:2" && active.directory == f.peer.directory && active.lastSeenAt == f.clock.now())
+    let r = try await core.createOutgoing(contactID: active.id, sessionID: "s", project: "p", question: "Q")
+    #expect(r.status == .queued && r.expiresAt == f.clock.now() + CoreConfig.outgoingTTL)
+    try await core.markSubmitted(r.id, remoteID: "remote", status: .processing)
+    #expect(try await core.request(r.id).remoteID == "remote")
+    let reply = Reply(requestID: "remote", body: "A", sources: [], sha256: "", mode: .reviewed, sentAt: f.clock.now())
+    try await core.updateOutgoing(r.id, status: .sent, reply: reply)
+    try await core.updateOutgoing(r.id, status: .held, reply: nil)
+    #expect(try await core.request(r.id).status == .sent)
+    #expect(try await core.outgoingReply(r.id)?.requestID == r.id)
+    let other = try await core.receiveFriendRequest(name: "Remove", address: "", fingerprint: "fp3")
+    try await core.removeFriend(other.id)
+    #expect(try await core.contacts().allSatisfy { $0.id != other.id })
+}
+
+@Test func incomingIdempotencyAndDirection() async throws {
+    var limits = CoreConfig()
+    limits.maxOpenRequestsPerContact = 1
+    let f = try await Fixture(config: limits)
+    _ = try await f.core.createOutgoing(contactID: f.peer.id, sessionID: "s", project: "main", question: "Q")
+    let first = try await f.core.receive(contactID: f.peer.id, sessionID: "s", project: "main", question: "Q", clientRequestID: "x")
+    let retry = try await f.core.receive(contactID: f.peer.id, sessionID: "s", project: "main", question: "Q", clientRequestID: "x")
+    #expect(first == retry)
+    _ = try await f.core.decide(requestID: first.id, .allowOnce, channel: .gui)
+    #expect(try await f.core.allowedIncoming().map(\.id) == [first.id])
+    #expect(try await f.core.answer(requestID: first.id, body: "Answer", sources: [], author: .executor).status == .sent)
+    #expect(try await f.core.allowedIncoming().isEmpty)
+}
+
+@Test func secretPatternsAndOrdinaryCode() {
+    for fixture in ["-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "AKIA" + String(repeating: "X", count: 16),
+                    "AIza" + String(repeating: "z", count: 35), "ghp_" + String(repeating: "x", count: 36),
+                    "xoxb-1234567890-1234567890-test", "sk-" + String(repeating: "b", count: 24),
+                    "password=hunter22", "token='value1234'", "secret=hello123",
+                    "Uz91QFc3zbmLxsN7g58Vj2PkwY0diRaH4+fvTESWqM69",
+                    "xQbKvfHGNPMrVYqzCpsjLFkaUeiomTgOAEcIhJdn"] {
+        #expect(!SecretScan.scan(fixture).isEmpty)
+    }
+    #expect(SecretScan.scan("First, call request.update(db) and return the result.\nlet token = request.token").isEmpty)
+}
+
+@Test func replyLookupIncludesSentIncomingWithoutMarkingFetched() async throws {
+    let f = try await Fixture()
+    let q = try await f.start(.allowOnce)
+    _ = try await f.core.answer(requestID: q.id, body: "Answer", sources: [], author: .owner)
+    let reply = try #require(try await f.core.outgoingReply(q.id))
+    #expect(reply.body == "Answer" && reply.fetchedAt == nil)
+    #expect(try await f.core.outgoingReply("missing") == nil)
+}
+
+@Test func migrationKeepsPhaseOneRequestsAndRepliesReadable() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let path = dir.appendingPathComponent("old.sqlite").path
+    let f = try await Fixture(path: path)
+    let q = try await f.start(.allowSession)
+    _ = try await f.deliver(q)
+    do {
+        let store = try Store(path: path)
+        try await store.db.write { db in
+            try db.execute(sql: """
+                DROP INDEX incoming_client_request;
+                DROP INDEX contacts_token;
+                ALTER TABLE requests DROP COLUMN client_request_id;
+                ALTER TABLE requests DROP COLUMN remote_id;
+                ALTER TABLE contacts DROP COLUMN inbound_token_hash;
+                DELETE FROM grdb_migrations WHERE identifier = 'collab-v1.1';
+                """)
+        }
+    }
+    let upgraded = try Core(store: Store(path: path), clock: f.clock.now)
+    #expect(try await upgraded.request(q.id).clientRequestID == nil)
+    #expect(try await upgraded.outgoingReply(q.id)?.body == "Original")
+    let new = try await upgraded.receive(contactID: f.peer.id, sessionID: "session", project: "main", question: "Q", clientRequestID: "key")
+    #expect(new.status == .processing && new.clientRequestID == "key")
+}
+
+@Test func queuedRequestsExpireAfterOutgoingTTL() async throws {
+    let f = try await Fixture()
+    let q = try await f.core.createOutgoing(contactID: f.peer.id, sessionID: "s", project: "main", question: "Q")
+    f.clock.advance(CoreConfig.outgoingTTL)
+    #expect(try await f.core.expireDue() == [q.id])
+    #expect(try await f.core.request(q.id).status == .expired)
 }
