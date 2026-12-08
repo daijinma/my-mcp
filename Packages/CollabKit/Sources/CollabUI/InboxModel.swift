@@ -24,6 +24,9 @@ public struct InboxActions {
     public var revokeGrant: (_ grantID: String) -> Void = { _ in }
     /// Ask a friend about one of their shared projects (GUI thread = one session per friend).
     public var ask: (_ contactID: String, _ project: String, _ question: String) -> Void = { _, _, _ in }
+    /// "claude" / "codex" / nil (off): local AI CLI that answers allowed requests by itself.
+    public var setAutoReply: (_ preset: String?) -> Void = { _ in }
+    public var retryAutoReply: (_ requestID: String) -> Void = { _ in }
 
     public var acceptFriend: (_ contactID: String) -> Void = { _ in }
     public var rejectFriend: (_ contactID: String) -> Void = { _ in }      // also cancels my own `requested` entry
@@ -62,6 +65,9 @@ public final class InboxModel {
     public var heldDrafts: [String: Draft] = [:]
     public var sessions: [Grant] = []               // active grants
     public var projects: [Project] = []
+    public var autoReplyPreset: String?             // nil = off
+    public var autoReplyRunning: Set<String> = []
+    public var autoReplyErrors: [String: String] = [:]
     public var actions = InboxActions()
 
     public init() {}

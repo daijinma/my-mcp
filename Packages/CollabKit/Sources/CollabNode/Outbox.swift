@@ -7,6 +7,7 @@ extension NodeHost {
         while !Task.isCancelled {
             do {
                 _ = try await core.expireDue()
+                scheduleAutoReplies()
                 for peer in try await core.contacts() {
                     try Task.checkCancellation()
                     if peer.status == .requested {

@@ -335,14 +335,15 @@ private struct IncomingRequestCard: View {
 
             Spacer(minLength: 4)
 
-            Button("允许并复制提示词") {
-                allowAndCopy(.allowOnce)
+            // With auto reply on, the local AI answers by itself; nothing to copy.
+            Button(model.autoReplyPreset == nil ? "允许并复制提示词" : "允许，AI 自动回复") {
+                if model.autoReplyPreset == nil { allowAndCopy(.allowOnce) } else { model.actions.decide(request.id, .allowOnce) }
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
 
             Button("本会话允许") {
-                allowAndCopy(.allowSession)
+                if model.autoReplyPreset == nil { allowAndCopy(.allowSession) } else { model.actions.decide(request.id, .allowSession) }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -353,9 +354,22 @@ private struct IncomingRequestCard: View {
     private var processingControls: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Label("等待 AI 回复", systemImage: "ellipsis.circle")
-                    .font(.caption)
-                    .foregroundStyle(.blue)
+                if model.autoReplyRunning.contains(request.id) {
+                    ProgressView().controlSize(.mini)
+                    Text("AI 正在回复…").font(.caption).foregroundStyle(.blue)
+                } else if let error = model.autoReplyErrors[request.id] {
+                    Label("自动回复失败：\(error)", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                    Button("重试") { model.actions.retryAutoReply(request.id) }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                } else {
+                    Label("等待 AI 回复", systemImage: "ellipsis.circle")
+                        .font(.caption)
+                        .foregroundStyle(.blue)
+                }
                 Spacer()
                 Button("复制提示词") {
                     copyPrompt()

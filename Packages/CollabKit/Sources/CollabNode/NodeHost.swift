@@ -54,6 +54,10 @@ public struct NodeConfig: Sendable {
     public var bindHost: String = "0.0.0.0"
     /// Override the primary LAN address used in links and pairing offers.
     public var advertisedHost: String?
+    /// Shell used for the auto-reply command. Default = the owner's interactive login zsh, so the command sees the same
+    /// PATH and environment as in their terminal. Tests use /bin/sh.
+    public var autoReplyShell = ["/bin/zsh", "-ilc"]
+    public var autoReplyTimeout: TimeInterval = 300
     /// CIDR list; empty = RFC 1918 + link-local + loopback. Requests from other source IPs get 403.
     public var allowedRanges: [String] = []
     public var advertise = true                     // Bonjour advertise + browse
@@ -103,7 +107,6 @@ public actor NodeHost {
 
     let secrets: SecretStore
     let identity: Identity
-    let lanHost: String
     var changed: @Sendable () -> Void = {}
     var localToken: String?
     var attempts: [String: [Date]] = [:]
@@ -118,6 +121,10 @@ public actor NodeHost {
     private var candidates: [NearbyNode] = []
     private var known = Set<String>()
     var operations: [String: Task<Void, Error>] = [:]
+    var autoReplyCommand: String?
+    var autoReplyRunning: Set<String> = []
+    var autoReplyErrors: [String: String] = [:]
+    var autoReplyTask: Task<Void, Never>?
     public private(set) var boundPeerPort: Int?
     public private(set) var isRunning = false
 
@@ -127,10 +134,10 @@ public actor NodeHost {
         try FileManager.default.createDirectory(at: config.dataDir, withIntermediateDirectories: true)
         identity = try Identity(config: config, secrets: secrets)
         core = try Core(store: Store(path: config.dataDir.appendingPathComponent("collab.sqlite").path), config: config.core)
-        lanHost = config.advertisedHost ?? LAN.primaryAddress()
     }
     public nonisolated var fingerprint: String { identity.fingerprint }
-    public var address: String { "\(lanHost):\(boundPeerPort ?? lastPort ?? config.peerPort)" }
+    /// Re-read every time: the LAN IP can change while the app runs (DHCP, Wi-Fi switch, VPN).
+    public var address: String { "\(config.advertisedHost ?? LAN.primaryAddress()):\(boundPeerPort ?? lastPort ?? config.peerPort)" }
     public var myLink: FriendLink { FriendLink(name: config.name, address: address, fingerprint: fingerprint) }
     public func setOnChange(_ handler: @escaping @Sendable () -> Void) {
         changed = handler

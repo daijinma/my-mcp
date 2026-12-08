@@ -19,7 +19,10 @@ public enum SecretScan {
         let range = NSRange(text.startIndex..., in: text)
         let found = candidate.matches(in: text, range: range).contains { match in
             guard let range = Range(match.range, in: text) else { return false }
-            let bytes = text[range].utf8
+            let token = text[range]
+            // Real keys mix upper and lower case; snake/kebab names like `my_app-backup-20261102` do not.
+            guard token.contains(where: \.isUppercase), token.contains(where: \.isLowercase) else { return false }
+            let bytes = token.utf8
             var counts: [UInt8: Int] = [:]
             for byte in bytes { counts[byte, default: 0] += 1 }
             let entropy = counts.values.reduce(0.0) { sum, count in

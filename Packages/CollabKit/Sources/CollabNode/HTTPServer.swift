@@ -135,6 +135,7 @@ extension NodeHost {
             guard !body.clientRequestId.isEmpty else { throw HTTPError(.badRequest) }
             let q = try await core.receive(contactID: peer.id, sessionID: body.sessionId, project: body.project,
                                            question: body.question, clientRequestID: body.clientRequestId)
+            if q.status == .processing { scheduleAutoReplies() }
             return try json(PeerStatus(q))
         }
         if path.count == 2 {

@@ -80,3 +80,8 @@ func sourcePolicy(_ item: (String, Bool)) {
     #expect(Draft.hash(body: "answer", sources: []) ==
             "c872245ac5a03ccab0e0f9f4eff7268df34d608137fed318b9e11812afda9b35")
 }
+
+@Test func highEntropyIgnoresLongIdentifiers() {
+    #expect(SecretScan.scan("see hr_tiger_ai_workbench-local-backup-20261102-091847 for details").isEmpty)
+    #expect(SecretScan.scan("key: Zk3pQ9vX2mL7wR4tY8nB1cF6hJ0dS5aG3eK9uI2oP7").contains(.secret(pattern: "high-entropy")))
+}

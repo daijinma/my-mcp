@@ -156,6 +156,14 @@ private struct FriendsListView: View {
                     Button("项目…") {
                         onOpenProjects()
                     }
+                    Picker("AI 自动回复", selection: Binding(
+                        get: { model.autoReplyPreset ?? "" },
+                        set: { model.actions.setAutoReply($0.isEmpty ? nil : $0) }
+                    )) {
+                        Text("关闭").tag("")
+                        Text("Claude Code").tag("claude")
+                        Text("Codex").tag("codex")
+                    }
                     Divider()
                     Toggle(
                         "开机启动",

@@ -150,6 +150,9 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         return config
     }
 
+    /// Auto-reply preset per data dir, so test instances keep their own choice.
+    var autoReplyKey: String { "autoReply:" + (node?.config.dataDir.path ?? "") }
+
     private func requireNode() throws -> NodeHost {
         guard let node else { throw AppError.nodeUnavailable }
         return node
@@ -176,6 +179,8 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         if await !node.isRunning {
             try await node.start()
         }
+        let preset = UserDefaults.standard.string(forKey: autoReplyKey)
+        await node.setAutoReply(command: preset.flatMap(AutoReplyPreset.init(rawValue:))?.command)
     }
 
     @discardableResult
@@ -222,6 +227,10 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         model.fingerprint = node.fingerprint
         model.address = running ? await node.address : ""
         cachedFriendLink = running ? await node.myLink.url : ""
+        let auto = await node.autoReply
+        model.autoReplyPreset = UserDefaults.standard.string(forKey: autoReplyKey).flatMap { auto.command == nil ? nil : $0 }
+        model.autoReplyRunning = auto.running
+        model.autoReplyErrors = auto.errors
         model.nearby = await node.nearby.map {
             NearbyPeer(name: $0.name, address: $0.address, fingerprint: $0.fingerprint)
         }
@@ -316,7 +325,9 @@ extension AppController {
         var actions = InboxActions()
         actions.decide = { [weak self] id, decision in
             self?.perform("无法处理请求。") { app in
-                _ = try await app.requireNode().core.decide(requestID: id, decision, channel: .gui)
+                let node = try app.requireNode()
+                _ = try await node.core.decide(requestID: id, decision, channel: .gui)
+                await node.scheduleAutoReplies()
             }
         }
         actions.prompt = { [weak self] id in
@@ -353,6 +364,15 @@ extension AppController {
                     app.model.lastError = "对方没有共享这个项目。"
                 }
             }
+        }
+        actions.setAutoReply = { [weak self] preset in
+            self?.perform("无法设置自动回复。") { app in
+                UserDefaults.standard.set(preset, forKey: app.autoReplyKey)
+                try await app.requireNode().setAutoReply(command: preset.flatMap(AutoReplyPreset.init(rawValue:))?.command)
+            }
+        }
+        actions.retryAutoReply = { [weak self] id in
+            self?.perform("无法重试自动回复。") { app in try await app.requireNode().retryAutoReply(id) }
         }
         actions.acceptFriend = { [weak self] id in
             self?.perform("无法接受好友请求。") { app in

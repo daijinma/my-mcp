@@ -25,6 +25,7 @@ private struct Pair {
             c.peerPort = 0
             c.pollInterval = 0.2
             c.advertise = false
+            c.autoReplyShell = ["/bin/sh", "-c"]
             return try NodeHost(config: c, secrets: MemorySecretStore())
         }
         a = try node("Alice")
@@ -268,5 +269,34 @@ private final class ChangeFlag: @unchecked Sendable {
         try await pair.a.core.upsertProject(.init(id: "p2", name: "later", description: "", path: pair.dir.path))
         let r = try await pair.b.ask(contactID: alice, sessionID: "s", project: "later", question: "q")
         #expect(r.status != .failed)
+    }
+}
+
+@Test func autoReplyAnswersAllowedRequests() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, bob in
+        // A fake AI CLI: ignores stdin noise, prints shell noise, then the tagged answer.
+        let fake = #"cat >/dev/null; echo "login banner"; printf '<answer>\nAuth uses JWT.\n</answer>\n<sources>\nREADME.md:1-2\n</sources>\n'"#
+        await pair.a.setAutoReply(command: fake)
+        let out = try await pair.b.ask(contactID: alice, sessionID: "s", project: "main", question: "How does auth work?")
+        let incoming = try #require(try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).first)
+        _ = try await pair.a.core.decide(requestID: incoming.id, .allowOnce, channel: .gui)
+        await pair.a.scheduleAutoReplies()
+        try await until { try await pair.b.core.request(out.id).status == .sent }
+        let reply = try #require(try await pair.b.core.outgoingReply(out.id))
+        #expect(reply.body == "Auth uses JWT.")
+        #expect(reply.sources == [SourceRef(path: "README.md", startLine: 1, endLine: 2)])
+        _ = bob
+
+        // A failing command leaves the request answerable by hand and records the error.
+        await pair.a.setAutoReply(command: "cat >/dev/null; echo boom >&2; exit 3")
+        let second = try await pair.b.ask(contactID: alice, sessionID: "s2", project: "main", question: "Again?")
+        let pending = try #require(try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).first)
+        _ = try await pair.a.core.decide(requestID: pending.id, .allowOnce, channel: .gui)
+        await pair.a.scheduleAutoReplies()
+        try await until { await pair.a.autoReply.errors[pending.id] != nil }
+        #expect(await pair.a.autoReply.errors[pending.id]?.contains("boom") == true)
+        #expect(try await pair.a.core.request(pending.id).status == .processing)
+        _ = second
     }
 }
