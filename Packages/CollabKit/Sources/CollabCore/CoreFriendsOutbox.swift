@@ -197,3 +197,17 @@ private func issueToken(_ db: Database, contactID: String) throws -> String {
     try db.execute(sql: "UPDATE contacts SET inbound_token_hash = ? WHERE id = ?", arguments: [tokenHash(token), contactID])
     return token
 }
+
+extension Core {
+    /// Earlier answered (sent) incoming exchanges with this friend about this project, created before `requestID`,
+    /// oldest first. Gives the answering AI the conversation so far.
+    public func history(contactID: String, project: String, before requestID: String, limit: Int = 10) throws -> [LocalAPI.HistoryItem] {
+        let current = try request(requestID)
+        let earlier = try requests(direction: .incoming, status: .sent).filter {
+            $0.contactID == contactID && $0.project == project && $0.id != requestID && $0.createdAt <= current.createdAt
+        }.prefix(limit)   // requests() is newest first
+        return try earlier.reversed().compactMap { r in
+            try outgoingReply(r.id).map { LocalAPI.HistoryItem(question: r.question, answer: $0.body) }
+        }
+    }
+}

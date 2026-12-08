@@ -194,10 +194,13 @@ extension NodeHost {
         case (.get, "incoming") where path.count == 1:
             let projects = try await core.projects()
             let contacts = try await core.contacts()
-            let items = try await core.allowedIncoming().compactMap { q -> LocalAPI.IncomingItem? in
+            var items: [LocalAPI.IncomingItem] = []
+            for q in try await core.allowedIncoming() {
                 guard let p = projects.first(where: { $0.name == q.project && $0.exposed }),
-                      let c = contacts.first(where: { $0.id == q.contactID && $0.status == .active }) else { return nil }
-                return .init(id: q.id, from: c.name, project: q.project, projectPath: p.path, question: q.question)
+                      let c = contacts.first(where: { $0.id == q.contactID && $0.status == .active }) else { continue }
+                let history = try await core.history(contactID: q.contactID, project: q.project, before: q.id)
+                items.append(.init(id: q.id, from: c.name, project: q.project, projectPath: p.path, question: q.question,
+                                   history: history.isEmpty ? nil : history))
             }
             return try json(items)
         case (.post, "incoming") where path.count == 3 && path.last == "reply":

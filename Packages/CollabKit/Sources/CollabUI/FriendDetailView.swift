@@ -148,12 +148,20 @@ struct FriendDetailView: View {
         .padding(.vertical, 10)
     }
 
+    private func grantLabel(_ grant: Grant) -> String {
+        switch grant.kind {
+        case .always: "\(grant.project) · 永久允许"
+        case .temporary: "\(grant.project) · 临时允许 · \(UIFormat.remainingSessionText(until: grant.expiresAt))"
+        default: "\(grant.project) · 本会话已允许 · \(UIFormat.remainingSessionText(until: grant.expiresAt))"
+        }
+    }
+
     private func sessionBanner(_ grant: Grant) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "checkmark.shield.fill")
                 .font(.caption)
                 .foregroundStyle(.blue)
-            Text("本会话已允许 · \(UIFormat.remainingSessionText(until: grant.expiresAt))")
+            Text(grantLabel(grant))
                 .font(.caption)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -336,17 +344,19 @@ private struct IncomingRequestCard: View {
             Spacer(minLength: 4)
 
             // With auto reply on, the local AI answers by itself; nothing to copy.
-            Button(model.autoReplyPreset == nil ? "允许并复制提示词" : "允许，AI 自动回复") {
-                if model.autoReplyPreset == nil { allowAndCopy(.allowOnce) } else { model.actions.decide(request.id, .allowOnce) }
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            Button(model.autoReplyPreset == nil ? "允许一次并复制" : "允许一次") { allow(.allowOnce) }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .help("只处理这一条提问")
 
-            Button("本会话允许") {
-                if model.autoReplyPreset == nil { allowAndCopy(.allowSession) } else { model.actions.decide(request.id, .allowSession) }
+            Menu("长期授权") {
+                Button("临时允许（8 小时）") { allow(.allowTemporary) }
+                Button("永久允许（直到撤销）") { allow(.allowAlways) }
             }
-            .buttonStyle(.bordered)
+            .menuStyle(.borderedButton)
             .controlSize(.small)
+            .fixedSize()
+            .help("TA 之后关于这个项目的提问不再询问你")
         }
         .padding(.top, 2)
     }
@@ -509,6 +519,10 @@ private struct IncomingRequestCard: View {
             return "回复已被安全检查拦截，请确认后再发送"
         }
         return "已拦截：" + flags.map(\.summaryText).joined(separator: "；")
+    }
+
+    private func allow(_ decision: Decision) {
+        if model.autoReplyPreset == nil { allowAndCopy(decision) } else { model.actions.decide(request.id, decision) }
     }
 
     private func allowAndCopy(_ decision: Decision) {

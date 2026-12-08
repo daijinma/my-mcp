@@ -24,7 +24,7 @@ public extension InboxModel {
     func activeSessionGrants(for contactID: String, now: Date = Date()) -> [Grant] {
         sessions.filter {
             $0.contactID == contactID
-                && $0.kind == .session
+                && $0.kind != .once
                 && $0.revokedAt == nil
                 && $0.expiresAt > now
         }
@@ -327,6 +327,8 @@ public extension InboxModel {
             case .deny:
                 self.incoming[idx].status = .rejected
             case .allowOnce:
+                self.incoming[idx].status = .processing
+            case .allowTemporary, .allowAlways:
                 self.incoming[idx].status = .processing
             case .allowSession:
                 self.incoming[idx].status = .processing

@@ -15,7 +15,9 @@ public enum RequestStatus: String, Codable, Sendable, CaseIterable {
     }
 }
 
-public enum Decision: String, Codable, Sendable { case deny, allowOnce, allowSession }
+/// allowSession: one requester session (kept for MCP sessions). allowTemporary: this friend + project for
+/// CoreConfig.temporaryGrant, any session. allowAlways: this friend + project until revoked.
+public enum Decision: String, Codable, Sendable { case deny, allowOnce, allowSession, allowTemporary, allowAlways }
 
 public enum CollabError: Error, Codable, Equatable, Sendable {
     case notPaired, outOfScope, staleDraft, expired, revoked
@@ -133,7 +135,7 @@ public struct Reply: Codable, Equatable, Sendable {
     }
 }
 
-public enum GrantKind: String, Codable, Sendable { case once, session }
+public enum GrantKind: String, Codable, Sendable { case once, session, temporary, always }
 
 public struct Grant: Codable, Equatable, Identifiable, Sendable {
     public var id: String

@@ -377,3 +377,29 @@ func sessionHoldsUnsafeDrafts(_ item: (String, [DraftFlag])) async throws {
     #expect(try await f.core.expireDue() == [q.id])
     #expect(try await f.core.request(q.id).status == .expired)
 }
+
+@Test func temporaryAndPermanentGrantsCoverAnySession() async throws {
+    let f = try await Fixture()
+    let temp = try await f.start(.allowTemporary, session: "a")
+    #expect(temp.status == .processing)
+    #expect(try await f.receive(session: "b").status == .processing)        // other session, same friend + project
+    f.clock.advance(8 * 3600 + 1)
+    #expect(try await f.receive(session: "c").status == .awaitingApproval)   // temporary grant expired
+
+    let always = try await f.start(.allowAlways, session: "d")
+    f.clock.advance(30 * 86_400)
+    #expect(try await f.receive(session: "e").status == .processing)        // still valid a month later
+    _ = try await f.core.revokeGrant(try #require(always.grantID))
+    #expect(try await f.receive(session: "f").status == .awaitingApproval)
+}
+
+@Test func historyListsEarlierAnsweredExchanges() async throws {
+    let f = try await Fixture()
+    let first = try await f.start(.allowAlways)
+    _ = try await f.core.answer(requestID: first.id, body: "Use JWT.", sources: [], author: .executor)
+    f.clock.advance(1)
+    let second = try await f.receive()
+    let history = try await f.core.history(contactID: f.peer.id, project: f.project.name, before: second.id)
+    #expect(history == [LocalAPI.HistoryItem(question: "How?", answer: "Use JWT.")])
+    #expect(Prompt.autoAnswer(request: second, from: "Peer", projectPath: "/repo", history: history).contains("A: Use JWT."))
+}

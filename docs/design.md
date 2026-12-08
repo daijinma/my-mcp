@@ -16,6 +16,18 @@ No built-in executor and no draft editor. The owner's own AI tool answers:
   secret scan or out-of-scope source → `held`, owner sends or rejects in the GUI. `draftReady` is no longer used.
 - The local AI can only answer requests the owner already allowed; it cannot allow, deny, send held replies, or accept friends.
 
+**Grants (owner feedback, supersedes the session-only model).** Per incoming request the owner picks:
+Deny / Allow once / Temporary (this friend + project, any session, 8 h) / Permanent (this friend + project until revoked).
+`allowSession` stays for MCP sessions but is not offered in the GUI. All grants can be revoked in the friend view.
+
+**Auto reply.** Optional owner setting (gear menu): Claude Code or Codex preset, run in read-only mode through the owner's
+login shell with cwd = project path and the prompt on stdin. Allowed requests are answered one at a time; the answer is
+parsed from `<answer>`/`<sources>` and goes through the same secret/scope checks (→ `held` on a hit). Failures leave the
+request in `processing` with a retry button.
+
+**Conversation history.** Every answer prompt (copied, auto reply, MCP `list_incoming`) includes up to 10 earlier answered
+exchanges with the same friend on the same project, so follow-up questions between the two AIs keep context.
+
 **Process model (§6).** One menu bar process (`LSUIElement`) hosts Core, the peer HTTPS server, and the local API. No separate
 launchd agent, no XPC. Quit = service stops. "Launch at login" uses `SMAppService.mainApp`. Admin operations are in-process
 calls from the GUI only; the local API has none of them.

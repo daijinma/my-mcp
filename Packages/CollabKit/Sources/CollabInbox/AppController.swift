@@ -334,7 +334,13 @@ extension AppController {
             guard let model = self?.model,
                   let request = model.incoming.first(where: { $0.id == id }),
                   let project = model.projects.first(where: { $0.name == request.project }) else { return "" }
-            return Prompt.answer(request: request, from: model.contactName(request.contactID), projectPath: project.path)
+            let history = model.incoming
+                .filter { $0.contactID == request.contactID && $0.project == request.project && $0.status == .sent
+                    && $0.id != request.id && $0.createdAt <= request.createdAt }
+                .prefix(10).reversed()
+                .compactMap { r in model.replies[r.id].map { LocalAPI.HistoryItem(question: r.question, answer: $0.body) } }
+            return Prompt.answer(request: request, from: model.contactName(request.contactID), projectPath: project.path,
+                                 history: history)
         }
         actions.replyManually = { [weak self] id, text in
             self?.perform("无法回复请求。") { app in

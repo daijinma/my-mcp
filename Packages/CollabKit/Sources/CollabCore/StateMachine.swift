@@ -29,7 +29,8 @@ public enum StateMachine {
     public static func apply(_ event: RequestEvent, to status: RequestStatus) throws -> RequestStatus {
         switch (status, event) {
         case (.received, .grantMatched), (.awaitingApproval, .decided(.allowOnce)),
-             (.awaitingApproval, .decided(.allowSession)):
+             (.awaitingApproval, .decided(.allowSession)), (.awaitingApproval, .decided(.allowTemporary)),
+             (.awaitingApproval, .decided(.allowAlways)):
             return .processing
         case (.received, .needsApproval):
             return .awaitingApproval

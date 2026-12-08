@@ -8,6 +8,7 @@ public struct CoreConfig: Sendable {
     public var sessionRateLimitPerHour = 30                // beyond this a session-granted request prompts again
     public var maxOpenRequestsPerContact = 20
     public var maxQuestionBytes = 16 * 1024
+    public var temporaryGrant: TimeInterval = 8 * 3600
     public init() {}
 }
 
@@ -76,8 +77,7 @@ public actor Core {
                                   project: project, question: question, status: .received, createdAt: now,
                                   expiresAt: now + config.approvalTTL, clientRequestID: clientRequestID)
             let grants = try Grant
-                .filter(Column("contact_id") == contactID && Column("session_id") == sessionID &&
-                        Column("project") == project && Column("revoked_at") == nil)
+                .filter(Column("contact_id") == contactID && Column("project") == project && Column("revoked_at") == nil)
                 .order(Column("created_at").desc, Column("rowid").desc)
                 .fetchAll(db)
             var event = RequestEvent.needsApproval
@@ -154,12 +154,17 @@ public actor Core {
             try request.apply(event)
             guard now < request.expiresAt else { throw CollabError.expired }
             if decision != .deny {
-                let once = decision == .allowOnce
-                let grant = Grant(id: ulid(at: now), contactID: request.contactID, sessionID: request.sessionID,
-                                  project: request.project, kind: once ? .once : .session,
-                                  requestID: once ? requestID : nil, createdAt: now,
-                                  expiresAt: once ? request.expiresAt : now + config.sessionCap,
-                                  idleTimeout: once ? config.approvalTTL : config.sessionIdle, lastUsedAt: now)
+                let century: TimeInterval = 100 * 365 * 86_400
+                let (kind, session, expires, idle): (GrantKind, String, Date, TimeInterval) = switch decision {
+                case .allowSession: (.session, request.sessionID, now + config.sessionCap, config.sessionIdle)
+                case .allowTemporary: (.temporary, "*", now + config.temporaryGrant, config.temporaryGrant)
+                case .allowAlways: (.always, "*", now + century, century)
+                default: (.once, request.sessionID, request.expiresAt, config.approvalTTL)
+                }
+                let grant = Grant(id: ulid(at: now), contactID: request.contactID, sessionID: session,
+                                  project: request.project, kind: kind,
+                                  requestID: kind == .once ? requestID : nil, createdAt: now,
+                                  expiresAt: expires, idleTimeout: idle, lastUsedAt: now)
                 try grant.insert(db)
                 request.grantID = grant.id
             }
@@ -233,7 +238,7 @@ public actor Core {
             var event = RequestEvent.hold
             var mode = ReplyMode.reviewed
             if let grantID = request.grantID, let grant = try Grant.fetchOne(db, key: grantID) {
-                mode = grant.kind == .session ? .sessionAuto : .reviewed
+                mode = grant.kind == .once ? .reviewed : .sessionAuto
                 if Policy.isActive(grant, at: now),
                    let project = try Project.filter(Column("name") == request.project).fetchOne(db), project.exposed,
                    try Contact.fetchOne(db, key: request.contactID)?.status == .active,

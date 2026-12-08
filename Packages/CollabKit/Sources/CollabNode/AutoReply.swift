@@ -58,7 +58,8 @@ extension NodeHost {
                 let project = try await core.projects().first { $0.name == next.project }
                 guard let project else { throw CollabError.outOfScope }
                 let contact = try await contact(next.contactID)
-                let prompt = Prompt.autoAnswer(request: next, from: contact.name, projectPath: project.path)
+                let history = try await core.history(contactID: next.contactID, project: next.project, before: next.id)
+                let prompt = Prompt.autoAnswer(request: next, from: contact.name, projectPath: project.path, history: history)
                 let output = try await AutoReplyRunner.run(shell: config.autoReplyShell, command: command, cwd: project.path,
                                                            stdin: prompt, timeout: config.autoReplyTimeout)
                 let (body, sources) = Prompt.parseAutoAnswer(output)
