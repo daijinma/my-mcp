@@ -31,6 +31,7 @@ public extension RequestStatus {
         case .cancelled: "已取消"
         case .revoked: "已撤销"
         case .failed: "失败"
+        case .queued: "排队中"
         }
     }
 
@@ -47,6 +48,7 @@ public extension RequestStatus {
         case .cancelled: .secondary
         case .revoked: .orange
         case .failed: .red
+        case .queued: .secondary
         }
     }
 }

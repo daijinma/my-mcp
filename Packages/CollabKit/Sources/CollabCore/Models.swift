@@ -5,6 +5,7 @@ import Foundation
 public enum RequestStatus: String, Codable, Sendable, CaseIterable {
     case received, awaitingApproval, processing, draftReady, held
     case sent, rejected, expired, cancelled, revoked, failed
+    case queued                        // outgoing only: not yet delivered to the peer
 
     public var isTerminal: Bool {
         switch self {
@@ -31,7 +32,8 @@ public struct DirectoryEntry: Codable, Equatable, Sendable {
     public init(name: String, description: String) { self.name = name; self.description = description }
 }
 
-public enum ContactStatus: String, Codable, Sendable { case pending, active, blocked }
+/// pending = they asked to be my friend, I have not answered. requested = I asked them, no answer yet.
+public enum ContactStatus: String, Codable, Sendable { case pending, requested, active, blocked }
 
 public struct Contact: Codable, Equatable, Identifiable, Sendable {
     public var id: String
@@ -72,11 +74,15 @@ public struct Request: Codable, Equatable, Identifiable, Sendable {
     public var grantID: String?
     public var createdAt: Date
     public var expiresAt: Date         // approval / review deadline
+    public var clientRequestID: String? // incoming: the requester's local ID (idempotency key per contact)
+    public var remoteID: String?        // outgoing: the ID the peer assigned
     public init(id: String, direction: Direction, contactID: String, sessionID: String, project: String,
-                question: String, status: RequestStatus, grantID: String? = nil, createdAt: Date, expiresAt: Date) {
+                question: String, status: RequestStatus, grantID: String? = nil, createdAt: Date, expiresAt: Date,
+                clientRequestID: String? = nil, remoteID: String? = nil) {
         self.id = id; self.direction = direction; self.contactID = contactID; self.sessionID = sessionID
         self.project = project; self.question = question; self.status = status; self.grantID = grantID
         self.createdAt = createdAt; self.expiresAt = expiresAt
+        self.clientRequestID = clientRequestID; self.remoteID = remoteID
     }
 }
 

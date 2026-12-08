@@ -1,7 +1,45 @@
 # Collab Inbox — Design
 
-Version: 1.0.0 · Date: 2026-12-08 · Status: Draft
+Version: 1.1.0 · Date: 2026-12-08 · Status: Draft
 Working name: 协作信箱 (code name `CollabInbox`). Final product name TBD.
+
+## 0. Revision 1.1 (owner feedback; supersedes the sections named below)
+
+**UI and answering (§5, §9, §12 GUI).** The app is a small menu bar app: a friend list, each friend's requests, and actions on them.
+No built-in executor and no draft editor. The owner's own AI tool answers:
+
+- Request actions: Deny / **Allow & copy prompt** (`allowOnce`) / **Allow this session** (`allowSession`). The copied prompt names
+  the request ID, project path, the question (labeled untrusted), and tells the AI to answer read-only and call the MCP tool `reply`.
+- Any allowed request (`processing`) is visible to the owner's local AI through MCP `list_incoming`, so "answer my collab inbox"
+  in Claude Code also works without copying.
+- `reply` (MCP/CLI) or the owner's typed reply (GUI) delivers the answer: clean → `sent` directly for both grant kinds;
+  secret scan or out-of-scope source → `held`, owner sends or rejects in the GUI. `draftReady` is no longer used.
+- The local AI can only answer requests the owner already allowed; it cannot allow, deny, send held replies, or accept friends.
+
+**Process model (§6).** One menu bar process (`LSUIElement`) hosts Core, the peer HTTPS server, and the local API. No separate
+launchd agent, no XPC. Quit = service stops. "Launch at login" uses `SMAppService.mainApp`. Admin operations are in-process
+calls from the GUI only; the local API has none of them.
+
+**Local API (§8).** HTTP on `127.0.0.1:<random port>`, bearer token. Port and token live in `<dataDir>/local.json` (mode 0600),
+which the `collab` CLI reads. `--data-dir` / `COLLAB_DATA_DIR` select a node, so two nodes can run on one Mac for testing.
+
+**Friends (§7 Pairing).** No invite codes, no QR. A friend is added by:
+
+1. LAN discovery: each node advertises Bonjour `_collabinbox._tcp` with TXT `name`, `fp` (SHA-256 of its TLS certificate DER).
+   The app lists "nearby" nodes. Works within one subnet only.
+2. Link: `collabinbox://add?addr=10.0.3.7:7443&fp=<hex>&name=Alice`, copied from the app and opened on the other Mac
+   (URL scheme opens the app). Works across subnets/VPN.
+
+Bob clicks Add → Bob's node calls `POST /v1/friend-requests {name, address, fingerprint, token}` on Alice, pinning Alice's `fp`.
+`token` is the secret Alice must use to call Bob. Alice sees the request and accepts or rejects (GUI only). Bob polls
+`GET /v1/friend-requests/{id}`; on accept it returns Alice's token for Bob. Each side then calls the other with
+`Authorization: Bearer <token>` over TLS pinned to the stored fingerprint. Tokens we hold are in Keychain; tokens we issued are
+stored as SHA-256 hashes. Unknown tokens reach only `/v1/health` and `/v1/friend-requests`.
+Accepted risk: the fingerprint from Bonjour or a link is trust-on-first-use; the app shows it for optional out-of-band checks.
+
+**Peer TLS.** Server: Hummingbird + NIOSSL with a self-signed P-256 certificate (key in Keychain). Client: `URLSession` with a
+delegate that compares the server certificate SHA-256 with the stored fingerprint (no hostname check). Client identity is the
+bearer token, not a client certificate.
 
 ## 1. Goal
 
@@ -160,7 +198,7 @@ Unpaired certificates can reach only `/v1/health` and `/v1/pair`. Knowing the ad
 | Method / path | Caller | Purpose |
 |---|---|---|
 | `GET /v1/health` | any allowed IP | liveness, version |
-| `POST /v1/pair`, `GET /v1/pair/{id}` | invite holder | pairing |
+| `POST /v1/friend-requests`, `GET /v1/friend-requests/{id}` | anyone on an allowed IP (≤ 10/min per IP) | add friend (§0) |
 | `GET /v1/directory` | contact | exposed projects (name, description) |
 | `POST /v1/requests` | contact | submit `{client_request_id, session_id, project, question}`; idempotent on `client_request_id` |
 | `GET /v1/requests/{id}` | original requester | status, plus reply once sent |
@@ -199,6 +237,8 @@ There are no approve, send, or grant commands.
 | `ask` | contact, project, question → request_id, status |
 | `get_reply` | request_id, wait_seconds (≤ 120) → status, answer, sources |
 | `cancel` | request_id → status |
+| `list_incoming` (answering side) | → requests the owner allowed and not yet answered: id, from, project, project_path, question |
+| `reply` (answering side) | request_id, answer, sources[] → `sent` or `held` |
 
 Each `collab mcp` process generates one session ID at startup.
 
