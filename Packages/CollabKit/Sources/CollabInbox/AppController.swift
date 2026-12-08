@@ -1,0 +1,439 @@
+import AppKit
+import CollabCore
+import CollabNode
+import CollabUI
+import OSLog
+import ServiceManagement
+import UserNotifications
+
+@MainActor
+final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    let model = InboxModel()
+
+    private let logger = Logger(subsystem: "CollabInbox", category: "App")
+    private var node: NodeHost?
+    private var cachedFriendLink = ""
+    private var refreshTimer: Timer?
+    private var refreshTask: Task<Void, Never>?
+    private var refreshPending = false
+    private var serviceTask: Task<Void, Never>?
+    private var isQuitting = false
+    private var launchFinished = false
+    private var openedURLs: [URL] = []
+    private var isConfirmingLinks = false
+    private var isChoosingProject = false
+    private var notificationAuthorization: Task<Bool, Never>?
+    private var seededNotifications = false
+    private var seenRequests: Set<String> = []
+    private var seenFriendRequests: Set<String> = []
+
+    private enum AppError: Error {
+        case invalidArguments
+        case nodeUnavailable
+        case invalidFriendLink
+        case projectNotFound
+        case loginNeedsApproval
+
+        var message: String {
+            switch self {
+            case .invalidArguments: "启动参数无效，请检查 --data-dir、--port 和 --name。"
+            case .nodeUnavailable: "协作服务尚未就绪。"
+            case .invalidFriendLink: "好友链接无效。"
+            case .projectNotFound: "找不到该项目。"
+            case .loginNeedsApproval: "请在系统设置中允许登录时启动。"
+            }
+        }
+    }
+
+    override init() {
+        super.init()
+        model.serviceOnline = false
+        configureActions()
+    }
+
+    var menuIcon: String {
+        guard model.serviceOnline else { return "tray.slash" }
+        return model.contacts.contains { model.waitingCount($0.id) > 0 } ? "tray.full" : "tray"
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let notifications = UNUserNotificationCenter.current()
+        notifications.delegate = self
+        notificationAuthorization = Task {
+            do {
+                return try await notifications.requestAuthorization(options: [.alert])
+            } catch {
+                logger.error("Notification authorization failed: \(String(describing: error), privacy: .private)")
+                return false
+            }
+        }
+
+        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        refreshTimer = timer
+
+        let startup = setServiceRunning(true)
+        Task {
+            await startup?.value
+            launchFinished = true
+            confirmOpenedLinks()
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        openedURLs.append(contentsOf: urls)
+        confirmOpenedLinks()
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list]
+    }
+
+    private static func configuration(
+        _ arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> NodeConfig {
+        var dataDir = environment["COLLAB_DATA_DIR"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? "~/Library/Application Support/CollabInbox"
+        let userName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        var name = userName.isEmpty ? ProcessInfo.processInfo.hostName : userName
+        var port = 7443
+        var args = arguments.makeIterator()
+        var seen: Set<String> = []
+
+        while let option = args.next() {
+            if option.hasPrefix("-psn_") { continue }
+            guard seen.insert(option).inserted, let value = args.next(), !value.hasPrefix("--"), !value.isEmpty else {
+                throw AppError.invalidArguments
+            }
+            switch option {
+            case "--data-dir": dataDir = value
+            case "--name": name = value
+            case "--port":
+                guard let parsed = Int(value), (0...65535).contains(parsed) else { throw AppError.invalidArguments }
+                port = parsed
+            default: throw AppError.invalidArguments
+            }
+        }
+
+        let path = (dataDir as NSString).expandingTildeInPath
+        let directory = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        var config = NodeConfig(dataDir: directory, name: name)
+        config.peerPort = port
+        return config
+    }
+
+    private func requireNode() throws -> NodeHost {
+        guard let node else { throw AppError.nodeUnavailable }
+        return node
+    }
+
+    private func startNode() async throws {
+        if node == nil {
+            let config = try Self.configuration(Array(CommandLine.arguments.dropFirst()))
+            model.myName = config.name
+            node = try NodeHost(config: config, secrets: KeychainSecretStore(service: "CollabInbox " + config.dataDir.path))
+        }
+        let node = try requireNode()
+        if !seededNotifications {
+            // Read the persisted baseline before opening the peer listener.
+            let contacts = try await node.core.contacts()
+            let requests = try await node.core.requests(direction: .incoming, status: .awaitingApproval)
+            seenFriendRequests.formUnion(contacts.filter { $0.status == .pending }.map(\.id))
+            seenRequests.formUnion(requests.map(\.id))
+            seededNotifications = true
+        }
+        await node.setOnChange { [weak self] in
+            Task { @MainActor in self?.refresh() }
+        }
+        if await !node.isRunning {
+            try await node.start()
+        }
+    }
+
+    @discardableResult
+    private func setServiceRunning(_ running: Bool) -> Task<Void, Never>? {
+        let previous = serviceTask
+        let next = perform(running ? "无法启动协作服务。" : "无法停止协作服务。") { controller in
+            await previous?.value
+            guard !controller.isQuitting else { return }
+            if running {
+                do {
+                    try await controller.startNode()
+                } catch {
+                    controller.model.serviceOnline = false
+                    throw error
+                }
+            } else {
+                await controller.node?.stop()
+            }
+        }
+        serviceTask = next
+        return next
+    }
+
+    private func refresh() {
+        guard !isQuitting else { return }
+        refreshPending = true
+        guard refreshTask == nil else { return }
+        refreshTask = Task {
+            while refreshPending && !isQuitting {
+                refreshPending = false
+                await reloadModel()
+            }
+            refreshTask = nil
+        }
+    }
+
+    private func reloadModel() async {
+        let loginStatus = SMAppService.mainApp.status
+        model.launchAtLogin = loginStatus == .enabled || loginStatus == .requiresApproval
+        guard let node else { return }
+        let running = await node.isRunning
+        model.serviceOnline = running
+        model.fingerprint = node.fingerprint
+        model.address = running ? await node.address : ""
+        cachedFriendLink = running ? await node.myLink.url : ""
+        model.nearby = await node.nearby.map {
+            NearbyPeer(name: $0.name, address: $0.address, fingerprint: $0.fingerprint)
+        }
+
+        let refreshError = "无法刷新协作信箱。"
+        do {
+            let core = node.core
+            let contacts = try await core.contacts()
+            let requests = try await core.requests(direction: nil, status: nil)
+            let incoming = requests.filter { $0.direction == .incoming }
+            let outgoing = requests.filter { $0.direction == .outgoing }
+            let sessions = try await core.activeGrants()
+            let projects = try await core.projects()
+            var replies: [String: Reply] = [:]
+            var heldDrafts: [String: Draft] = [:]
+            for request in requests {
+                replies[request.id] = try await core.outgoingReply(request.id)
+                if request.direction == .incoming && request.status == .held {
+                    heldDrafts[request.id] = try await core.latestDraft(requestID: request.id)
+                }
+            }
+
+            model.contacts = contacts
+            model.incoming = incoming
+            model.outgoing = outgoing
+            model.replies = replies
+            model.heldDrafts = heldDrafts
+            model.sessions = sessions
+            model.projects = projects
+            if model.lastError == refreshError { model.lastError = nil }
+            notifyNewItems(incoming: incoming, contacts: contacts)
+        } catch {
+            if model.lastError == nil { model.lastError = refreshError }
+            logger.error("Inbox refresh failed: \(String(describing: error), privacy: .private)")
+        }
+    }
+
+    private func notifyNewItems(incoming: [Request], contacts: [Contact]) {
+        guard seededNotifications, !isQuitting else { return }
+
+        for request in incoming where request.status == .awaitingApproval {
+            guard seenRequests.insert(request.id).inserted else { continue }
+            postNotification(
+                id: "approval-\(request.id)", title: "\(model.contactName(request.contactID)) 问 \(request.project)",
+                body: String(request.question.prefix(80))
+            )
+        }
+        for contact in contacts where contact.status == .pending {
+            guard seenFriendRequests.insert(contact.id).inserted else { continue }
+            postNotification(id: "friend-\(contact.id)", title: "\(contact.name) 请求添加好友",
+                             body: "在协作信箱中查看。")
+        }
+    }
+
+    private func postNotification(id: String, title: String, body: String) {
+        Task {
+            guard await notificationAuthorization?.value == true, !isQuitting else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            do {
+                try await UNUserNotificationCenter.current().add(
+                    UNNotificationRequest(identifier: id, content: content, trigger: nil)
+                )
+            } catch {
+                logger.error("Inbox notification failed: \(String(describing: error), privacy: .private)")
+            }
+        }
+    }
+
+    @discardableResult
+    private func perform(
+        _ failureMessage: String, _ operation: @escaping @MainActor (AppController) async throws -> Void
+    ) -> Task<Void, Never>? {
+        guard !isQuitting else { return nil }
+        return Task {
+            guard !isQuitting else { return }
+            model.lastError = nil
+            do {
+                try await operation(self)
+            } catch {
+                model.lastError = (error as? AppError)?.message ?? failureMessage
+                logger.error("Inbox action failed: \(String(describing: error), privacy: .private)")
+            }
+            refresh()
+        }
+    }
+}
+
+extension AppController {
+    private func configureActions() {
+        var actions = InboxActions()
+        actions.decide = { [weak self] id, decision in
+            self?.perform("无法处理请求。") { app in
+                _ = try await app.requireNode().core.decide(requestID: id, decision, channel: .gui)
+            }
+        }
+        actions.prompt = { [weak self] id in
+            guard let model = self?.model,
+                  let request = model.incoming.first(where: { $0.id == id }),
+                  let project = model.projects.first(where: { $0.name == request.project }) else { return "" }
+            return Prompt.answer(request: request, from: model.contactName(request.contactID), projectPath: project.path)
+        }
+        actions.replyManually = { [weak self] id, text in
+            self?.perform("无法回复请求。") { app in
+                _ = try await app.requireNode().core.answer(requestID: id, body: text, sources: [], author: .owner)
+            }
+        }
+        actions.approveSend = { [weak self] id, hash in
+            self?.perform("无法发送待审回复。") { app in
+                _ = try await app.requireNode().core.approveSend(requestID: id, sha256: hash, channel: .gui)
+            }
+        }
+        actions.rejectDraft = { [weak self] id in
+            self?.perform("无法拒绝待审回复。") { app in
+                _ = try await app.requireNode().core.rejectDraft(requestID: id, channel: .gui)
+            }
+        }
+        actions.revokeGrant = { [weak self] id in
+            self?.perform("无法撤销授权。") { app in
+                _ = try await app.requireNode().core.revokeGrant(id)
+            }
+        }
+        actions.acceptFriend = { [weak self] id in
+            self?.perform("无法接受好友请求。") { app in
+                try await app.requireNode().acceptFriend(id)
+            }
+        }
+        actions.rejectFriend = { [weak self] id in
+            self?.perform("无法移除好友请求。") { app in
+                try await app.requireNode().rejectFriend(id)
+            }
+        }
+        actions.addNearby = { [weak self] peer in
+            self?.perform("无法添加附近的好友。") { app in
+                let link = FriendLink(name: peer.name, address: peer.address, fingerprint: peer.fingerprint)
+                _ = try await app.requireNode().addFriend(link)
+            }
+        }
+        actions.addFriendLink = { [weak self] url in
+            self?.perform("无法添加好友。") { app in
+                guard let link = FriendLink(url: url.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                    throw AppError.invalidFriendLink
+                }
+                _ = try await app.requireNode().addFriend(link)
+            }
+        }
+        actions.myFriendLink = { [weak self] in self?.cachedFriendLink ?? "" }
+        actions.addProject = { [weak self] in
+            self?.perform("无法添加项目。") { app in try await app.addProject() }
+        }
+        actions.setProjectExposed = { [weak self] id, exposed in
+            self?.perform("无法更新项目共享状态。") { app in
+                let core = try app.requireNode().core
+                guard var project = try await core.projects().first(where: { $0.id == id }) else {
+                    throw AppError.projectNotFound
+                }
+                project.exposed = exposed
+                try await core.upsertProject(project)
+            }
+        }
+        actions.setServiceRunning = { [weak self] running in self?.setServiceRunning(running) }
+        actions.setLaunchAtLogin = { [weak self] enabled in
+            self?.perform("无法更改登录时启动设置。") { app in try app.setLaunchAtLogin(enabled) }
+        }
+        actions.quit = { [weak self] in self?.quit() }
+        model.actions = actions
+    }
+
+    private func addProject() async throws {
+        guard !isChoosingProject else { return }
+        let core = try requireNode().core
+        isChoosingProject = true
+        defer { isChoosingProject = false }
+
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "添加项目"
+        NSApp.activate()
+        guard panel.runModal() == .OK, let folder = panel.url, !isQuitting else { return }
+
+        let base = folder.lastPathComponent
+        let names = Set(try await core.projects().map(\.name))
+        var name = base
+        var suffix = 2
+        while names.contains(name) {
+            name = "\(base) \(suffix)"
+            suffix += 1
+        }
+        try await core.upsertProject(Project(id: UUID().uuidString, name: name, description: "", path: folder.path))
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) throws {
+        let login = SMAppService.mainApp
+        let status = login.status
+        let isRegistered = status == .enabled || status == .requiresApproval
+        if enabled && !isRegistered {
+            try login.register()
+        } else if !enabled && isRegistered {
+            try login.unregister()
+        }
+        if enabled && login.status == .requiresApproval {
+            throw AppError.loginNeedsApproval
+        }
+    }
+
+    private func confirmOpenedLinks() {
+        guard launchFinished, !isConfirmingLinks, !isQuitting, !openedURLs.isEmpty else { return }
+        isConfirmingLinks = true
+        let url = openedURLs.removeFirst()
+        perform("无法添加好友。") { app in
+            defer {
+                app.isConfirmingLinks = false
+                app.confirmOpenedLinks()
+            }
+            guard let link = FriendLink(url: url.absoluteString) else { throw AppError.invalidFriendLink }
+            let alert = NSAlert()
+            alert.messageText = "添加 \(link.name) 为好友？"
+            alert.informativeText = "\(link.address)\n指纹 \(link.fingerprint.prefix(12))"
+            alert.addButton(withTitle: "添加")
+            alert.addButton(withTitle: "取消")
+            NSApp.activate()
+            guard alert.runModal() == .alertFirstButtonReturn, !app.isQuitting else { return }
+            _ = try await app.requireNode().addFriend(link)
+        }
+    }
+
+    private func quit() {
+        guard !isQuitting else { return }
+        isQuitting = true
+        refreshTimer?.invalidate()
+        Task {
+            await serviceTask?.value
+            await node?.stop()
+            NSApp.terminate(nil)
+        }
+    }
+}
