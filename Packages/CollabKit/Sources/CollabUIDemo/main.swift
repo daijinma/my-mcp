@@ -19,42 +19,26 @@ private func runSnapshots(outputDirPath: String) throws {
     let offlineModel = InboxModel.previewOffline
 
     let specs: [(filename: String, view: AnyView)] = [
-        (
-            "ui-friends.png",
-            AnyView(MenuBarRoot(model: previewModel, initialRoute: .friends, snapshotRender: true))
-        ),
-        (
-            "ui-friend-detail.png",
-            AnyView(MenuBarRoot(model: previewModel, initialRoute: .friendDetail("c-linxi"), snapshotRender: true))
-        ),
-        (
-            "ui-held.png",
-            AnyView(MenuBarRoot(model: previewModel, initialRoute: .friendDetail("c-chenmo"), snapshotRender: true))
-        ),
-        (
-            "ui-projects.png",
-            AnyView(MenuBarRoot(model: previewModel, initialRoute: .projects, snapshotRender: true))
-        ),
-        (
-            "ui-settings.png",
-            AnyView(MenuBarRoot(model: previewModel, initialRoute: .settings, snapshotRender: true))
-        ),
-        (
-            "ui-empty.png",
-            AnyView(MenuBarRoot(model: emptyModel, initialRoute: .friends, snapshotRender: true))
-        ),
-        (
-            "ui-offline.png",
-            AnyView(MenuBarRoot(model: offlineModel, initialRoute: .friends, snapshotRender: true))
-        ),
+        ("ui-popover.png", AnyView(MenuBarRoot(model: previewModel, snapshotRender: true))),
+        ("ui-popover-empty.png", AnyView(MenuBarRoot(model: emptyModel, snapshotRender: true))),
+        ("ui-popover-offline.png", AnyView(MenuBarRoot(model: offlineModel, snapshotRender: true))),
         (
             "ui-main-chat.png",
             AnyView(MainWindowView(model: previewModel, initialSelection: .friend("c-linxi"), snapshotRender: true))
         ),
         (
+            "ui-main-held.png",
+            AnyView(MainWindowView(model: previewModel, initialSelection: .friend("c-chenmo"), snapshotRender: true))
+        ),
+        (
             "ui-main-settings.png",
             AnyView(MainWindowView(model: previewModel, initialSelection: .settings, snapshotRender: true))
         ),
+        (
+            "ui-main-projects.png",
+            AnyView(MainWindowView(model: previewModel, initialSelection: .projects, snapshotRender: true))
+        ),
+        ("ui-main-empty.png", AnyView(MainWindowView(model: emptyModel, snapshotRender: true))),
     ]
 
     for spec in specs {
@@ -90,6 +74,7 @@ private func runSnapshots(outputDirPath: String) throws {
 // MARK: - Menu Bar Demo App
 
 struct DemoApp: App {
+    @Environment(\.openWindow) private var openWindow
     @State private var model: InboxModel = {
         let m = InboxModel.preview
         m.actions.quit = { NSApplication.shared.terminate(nil) }
@@ -99,6 +84,12 @@ struct DemoApp: App {
     var body: some Scene {
         MenuBarExtra {
             MenuBarRoot(model: model)
+                .onAppear {
+                    model.actions.openMainWindow = {
+                        openWindow(id: "workspace")
+                        NSApp.activate()
+                    }
+                }
         } label: {
             Label(
                 "MyMCP",
@@ -108,6 +99,11 @@ struct DemoApp: App {
             )
         }
         .menuBarExtraStyle(.window)
+
+        Window("MyMCP", id: "workspace") {
+            MainWindowView(model: model)
+        }
+        .defaultSize(width: 800, height: 580)
     }
 }
 

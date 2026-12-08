@@ -30,18 +30,6 @@ public extension InboxModel {
         }
     }
 
-    func incomingRequests(for contactID: String) -> [Request] {
-        incoming
-            .filter { $0.contactID == contactID }
-            .sorted { $0.createdAt > $1.createdAt }
-    }
-
-    func outgoingRequests(for contactID: String) -> [Request] {
-        outgoing
-            .filter { $0.contactID == contactID }
-            .sorted { $0.createdAt > $1.createdAt }
-    }
-
     /// Unified timeline (both incoming and outgoing) for one friend, oldest first (chat style).
     func timeline(for contactID: String) -> [Request] {
         (incoming.filter { $0.contactID == contactID } + outgoing.filter { $0.contactID == contactID })
@@ -76,6 +64,12 @@ public extension InboxModel {
         model.address = "10.0.3.7:7443"
         model.fingerprint = "9f4c2b81e7a04d3e8b1256c0a1d4f920e317a4c8d902b6f1e5a3c7d89012ef34"
         model.launchAtLogin = true
+        model.appVersion = "1.2.0"
+        model.availableUpdate = AppUpdate(
+            version: "1.3.0",
+            notes: "…",
+            pageURL: URL(string: "https://github.com/daijinma/my-mcp/releases")!
+        )
         model.availableAITools = [
             LocalAITool(id: "claude", title: "Claude Code", binaryPath: "/Users/liming/.local/bin/claude", command: "claude -p"),
             LocalAITool(id: "codex", title: "Codex", binaryPath: "/opt/homebrew/bin/codex", command: "codex exec"),
@@ -349,6 +343,7 @@ public extension InboxModel {
     static var previewOffline: InboxModel {
         let model = InboxModel.preview
         model.serviceOnline = false
+        model.availableUpdate = nil
         return model
     }
 

@@ -93,6 +93,25 @@ extension DraftFlag {
     }
 }
 
+// MARK: - Permission Presentation
+
+extension PermissionMode {
+    var zhTitle: String {
+        switch self {
+        case .autoAI: "全AI自动"
+        case .allowToday: "今天允许"
+        case .askEvery: "每次询问"
+        }
+    }
+
+    var zhDescription: String {
+        switch self {
+        case .autoAI: "收到消息直接用默认 AI 和文件夹自动回复"
+        case .allowToday: "今天内自动回复，次日恢复每次询问"
+        case .askEvery: "收到消息时先询问，可临时调整工具和目录"
+        }
+    }
+}
 // MARK: - Formatting Helpers
 
 enum UIFormat {
@@ -111,20 +130,6 @@ enum UIFormat {
         let hours = minutes / 60
         if hours < 24 { return "\(hours) 小时前在线" }
         return "离线"
-    }
-
-    static func shortFingerprint(_ nodeID: String) -> String {
-        let cleaned = nodeID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleaned.count > 12 else { return cleaned }
-        let prefix = cleaned.prefix(12)
-        var parts: [String] = []
-        var idx = prefix.startIndex
-        while idx < prefix.endIndex {
-            let next = prefix.index(idx, offsetBy: 4, limitedBy: prefix.endIndex) ?? prefix.endIndex
-            parts.append(String(prefix[idx..<next]))
-            idx = next
-        }
-        return parts.joined(separator: " ") + "…"
     }
 
     static func remainingSessionText(until deadline: Date, now: Date = Date()) -> String {
@@ -253,6 +258,56 @@ struct NativeSwitchToggle: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
+        }
+    }
+}
+
+struct UpdateBanner: View {
+    let title: String
+    let model: InboxModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if model.updateState == .installing {
+                HStack(spacing: 6) {
+                    SmallProgressIndicator()
+                    Text("正在更新…")
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .fontWeight(.medium)
+                    Spacer(minLength: 0)
+                    Button("更新", action: model.actions.installUpdate)
+                        .controlSize(.small)
+                }
+                if case .failed(let message) = model.updateState {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(3)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .font(.caption)
+        .padding(8)
+        .background(Color.accentColor.opacity(0.09))
+    }
+}
+
+struct SmallProgressIndicator: View {
+    @Environment(\.isSnapshotRender) private var isSnapshotRender
+    var size: ControlSize = .small
+
+    var body: some View {
+        if isSnapshotRender {
+            Image(systemName: "ellipsis.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            ProgressView()
+                .controlSize(size)
         }
     }
 }

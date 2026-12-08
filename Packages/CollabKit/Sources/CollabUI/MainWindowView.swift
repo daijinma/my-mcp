@@ -18,6 +18,8 @@ public struct MainWindowView: View {
     }
 
     public var body: some View {
+        let snapshotHeight: CGFloat = selection == .settings ? 760 : 580
+
         HStack(spacing: 0) {
             WorkspaceSidebar(model: model, selection: $selection)
                 .frame(width: 232)
@@ -32,12 +34,21 @@ public struct MainWindowView: View {
             minWidth: snapshotRender ? 800 : 700,
             idealWidth: 800,
             maxWidth: snapshotRender ? 800 : .infinity,
-            minHeight: snapshotRender ? 580 : 480,
+            minHeight: snapshotRender ? snapshotHeight : 480,
             idealHeight: 580,
-            maxHeight: snapshotRender ? 580 : .infinity
+            maxHeight: snapshotRender ? snapshotHeight : .infinity
         )
+        .background {
+            if snapshotRender {
+                Color(nsColor: .windowBackgroundColor)
+            }
+        }
         .environment(\.isSnapshotRender, snapshotRender)
-        .onAppear { ensureSelection() }
+        .onAppear {
+            consumePendingSelection()
+            ensureSelection()
+        }
+        .onChange(of: model.pendingSelection) { _, _ in consumePendingSelection() }
         .onChange(of: model.activeContacts.map(\.id)) { _, _ in ensureSelection() }
     }
 
@@ -62,6 +73,12 @@ public struct MainWindowView: View {
                 )
             }
         }
+    }
+
+    private func consumePendingSelection() {
+        guard let pending = model.pendingSelection else { return }
+        selection = pending
+        model.pendingSelection = nil
     }
 
     private func ensureSelection() {
@@ -132,6 +149,12 @@ private struct WorkspaceSidebar: View {
                 }
             }
 
+            if let update = model.availableUpdate {
+                UpdateBanner(title: "新版本 v\(update.version)", model: model)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+            }
             Divider()
             footerNav
         }
@@ -797,7 +820,7 @@ private struct WorkspaceOutgoingCard: View {
                 }
             } else if !request.status.isTerminal {
                 HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
+                    SmallProgressIndicator(size: .mini)
                     Text(request.status == .processing ? "对方 AI 正在回答…" : "等待对方批准…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -823,13 +846,43 @@ private struct WorkspaceIncomingCard: View {
     let senderName: String
     let onToast: (String) -> Void
 
-    @State private var selectedToolID = ""
-    @State private var selectedFolderPath = ""
-    @State private var selectedPermission: PermissionMode = .askEvery
-    @State private var initialized = false
+    @State private var selectedToolID: String
+    @State private var selectedFolderPath: String
+    @State private var showApprovalOptions: Bool
     @State private var manualReplyExpanded = false
     @State private var manualReplyText = ""
     @State private var sentExpanded = false
+
+    init(model: InboxModel, request: Request, senderName: String, onToast: @escaping (String) -> Void) {
+        self.model = model
+        self.request = request
+        self.senderName = senderName
+        self.onToast = onToast
+
+        var toolID = ""
+        if let requestTool = request.aiTool, !requestTool.isEmpty {
+            toolID = requestTool == "manual" ? "" : requestTool
+        } else if let defaultTool = model.replyDefaults.toolID,
+                  model.availableAITools.contains(where: { $0.id == defaultTool }) {
+            toolID = defaultTool
+        }
+
+        let folderPath: String
+        if let folder = request.folderPath, !folder.isEmpty {
+            folderPath = folder
+        } else if !request.project.isEmpty,
+                  let matched = model.projects.first(where: { $0.name == request.project }) {
+            folderPath = matched.path
+        } else if let folder = model.replyDefaults.folderPath, !folder.isEmpty {
+            folderPath = folder
+        } else {
+            folderPath = model.projects.first?.path ?? ""
+        }
+
+        _selectedToolID = State(initialValue: toolID)
+        _selectedFolderPath = State(initialValue: folderPath)
+        _showApprovalOptions = State(initialValue: folderPath.isEmpty)
+    }
 
     private var heldDraft: Draft? { model.heldDrafts[request.id] }
 
@@ -889,7 +942,6 @@ private struct WorkspaceIncomingCard: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(request.status == .held ? Color.red.opacity(0.28) : Color.primary.opacity(0.09), lineWidth: 1)
         )
-        .onAppear { seedDefaultsIfNeeded() }
         .onChange(of: model.availableAITools.map(\.id)) { _, _ in
             if selectedToolID.isEmpty,
                let defTool = model.replyDefaults.toolID,
@@ -899,165 +951,153 @@ private struct WorkspaceIncomingCard: View {
         }
     }
 
-    private func seedDefaultsIfNeeded() {
-        guard !initialized else { return }
-        initialized = true
-        if let reqTool = request.aiTool, !reqTool.isEmpty {
-            selectedToolID = reqTool == "manual" ? "" : reqTool
-        } else if let defTool = model.replyDefaults.toolID, !defTool.isEmpty,
-                  model.availableAITools.contains(where: { $0.id == defTool }) {
-            selectedToolID = defTool
-        }
-        if let folder = request.folderPath, !folder.isEmpty {
-            selectedFolderPath = folder
-        } else if !request.project.isEmpty,
-                  let matched = model.projects.first(where: { $0.name == request.project }) {
-            selectedFolderPath = matched.path
-        } else if let defFolder = model.replyDefaults.folderPath, !defFolder.isEmpty {
-            selectedFolderPath = defFolder
-        } else if let firstProj = model.projects.first {
-            selectedFolderPath = firstProj.path
-        }
-        if model.replyDefaults.permission == .allowToday && !model.replyDefaults.allowsAutoProcess() {
-            selectedPermission = .askEvery
-        } else {
-            selectedPermission = model.replyDefaults.permission
-        }
-    }
-
     private var approvalPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Spacious 2-column row: AI tool + Folder picker
-            HStack(spacing: 12) {
-                HStack(spacing: 6) {
-                    Text("AI")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    if isSnapshotRender {
-                        Text(model.aiToolTitle(selectedToolID.isEmpty ? nil : selectedToolID))
-                            .font(.caption)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                    } else {
-                        Picker("AI 工具", selection: $selectedToolID) {
-                            Text("手动（仅复制）").tag("")
-                            ForEach(model.availableAITools) { tool in
-                                Text(tool.title).tag(tool.id)
-                            }
-                        }
-                        .labelsHidden()
-                        .controlSize(.small)
-                    }
-                }
-
-                HStack(spacing: 6) {
-                    Text("文件夹")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    if isSnapshotRender {
-                        Text(selectedFolderPath.isEmpty ? "选择文件夹…" : model.folderDisplayName(selectedFolderPath))
-                            .font(.caption)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                    } else {
-                        Menu {
-                            if !model.projects.isEmpty {
-                                ForEach(model.projects) { project in
-                                    Button {
-                                        selectedFolderPath = project.path
-                                    } label: {
-                                        if selectedFolderPath == project.path {
-                                            Label(project.name, systemImage: "checkmark")
-                                        } else {
-                                            Text(project.name)
-                                        }
-                                    }
-                                }
-                                Divider()
-                            }
-                            Button("选择其他文件夹…") {
-                                model.actions.pickFolder { path in
-                                    selectedFolderPath = path
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "folder")
-                                    .font(.caption2)
-                                Text(selectedFolderPath.isEmpty ? "选择文件夹…" : model.folderDisplayName(selectedFolderPath))
-                                    .lineLimit(1)
-                            }
-                        }
-                        .menuStyle(.borderedButton)
-                        .controlSize(.small)
-                    }
-                }
-
-                Spacer(minLength: 0)
-            }
-
-            if !selectedFolderPath.isEmpty {
-                Text(selectedFolderPath)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            // Row 2: Permission segmented + Reject / Approve
             HStack(spacing: 8) {
-                if isSnapshotRender {
-                    HStack(spacing: 2) {
-                        ForEach(PermissionMode.allCases, id: \.self) { mode in
-                            Text(mode.zhTitle)
-                                .font(.caption)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(
-                                    selectedPermission == mode ? Color(nsColor: .textBackgroundColor) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 5)
-                                )
-                        }
-                    }
-                    .padding(2)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                if selectedFolderPath.isEmpty {
+                    Text("请先选择文件夹")
+                        .foregroundStyle(.secondary)
                 } else {
-                    Picker("权限", selection: $selectedPermission) {
-                        ForEach(PermissionMode.allCases, id: \.self) { mode in
-                            Text(mode.zhTitle).tag(mode)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                    .frame(maxWidth: 230)
+                    Text("由 \(model.aiToolTitle(selectedToolID)) 在 \(model.folderDisplayName(selectedFolderPath)) 中回答")
+                        .lineLimit(1)
                 }
+                Spacer(minLength: 4)
+                Button("更改") { showApprovalOptions.toggle() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .font(.callout)
 
+            if showApprovalOptions {
+                approvalOptions
+            }
+
+            HStack(spacing: 8) {
                 Spacer(minLength: 4)
 
                 Button("拒绝") {
                     model.actions.decideWithOptions(request.id, .deny, nil, nil)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
 
-                Button(selectedToolID.isEmpty ? "允许并复制" : "允许并回复") {
-                    let toolArg = selectedToolID.isEmpty ? "manual" : selectedToolID
-                    let folderArg = selectedFolderPath.isEmpty ? nil : selectedFolderPath
-                    model.actions.decideWithOptions(request.id, selectedPermission.decision, folderArg, toolArg)
-                    if selectedToolID.isEmpty {
-                        copyPrompt()
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(selectedFolderPath.isEmpty)
+                approvalAction
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selectedFolderPath.isEmpty)
             }
+            .controlSize(.small)
         }
         .padding(10)
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private var approvalOptions: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Text("AI")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                if isSnapshotRender {
+                    Text(model.aiToolTitle(selectedToolID))
+                        .font(.caption)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                } else {
+                    Picker("AI 工具", selection: $selectedToolID) {
+                        Text("手动（仅复制）").tag("")
+                        ForEach(model.availableAITools) { tool in
+                            Text(tool.title).tag(tool.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Text("文件夹")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                if isSnapshotRender {
+                    Text(selectedFolderPath.isEmpty ? "选择文件夹…" : model.folderDisplayName(selectedFolderPath))
+                        .font(.caption)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                } else {
+                    Menu {
+                        if !model.projects.isEmpty {
+                            ForEach(model.projects) { project in
+                                Button {
+                                    selectedFolderPath = project.path
+                                } label: {
+                                    if selectedFolderPath == project.path {
+                                        Label(project.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(project.name)
+                                    }
+                                }
+                            }
+                            Divider()
+                        }
+                        Button("选择其他文件夹…") {
+                            model.actions.pickFolder { path in
+                                selectedFolderPath = path
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                                .font(.caption2)
+                            Text(selectedFolderPath.isEmpty ? "选择文件夹…" : model.folderDisplayName(selectedFolderPath))
+                                .lineLimit(1)
+                        }
+                    }
+                    .menuStyle(.borderedButton)
+                    .controlSize(.small)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    @ViewBuilder
+    private var approvalAction: some View {
+        let title = selectedToolID.isEmpty ? "允许并复制提示词" : "允许并回复"
+        if isSnapshotRender {
+            HStack(spacing: 6) {
+                Text(title)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+            }
+            .font(.callout)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .foregroundStyle(selectedFolderPath.isEmpty ? Color.secondary : Color.white)
+            .background(
+                selectedFolderPath.isEmpty ? Color.secondary.opacity(0.12) : Color.accentColor,
+                in: RoundedRectangle(cornerRadius: 5)
+            )
+        } else {
+            Menu {
+                Button("今天内都自动回复") { approve(PermissionMode.allowToday.decision) }
+                Button("以后都自动回复") { approve(PermissionMode.autoAI.decision) }
+            } label: {
+                Text(title)
+            } primaryAction: {
+                approve(.allowOnce)
+            }
+        }
+    }
+
+    private func approve(_ decision: Decision) {
+        guard !selectedFolderPath.isEmpty else { return }
+        let toolArg = selectedToolID.isEmpty ? "manual" : selectedToolID
+        model.actions.decideWithOptions(request.id, decision, selectedFolderPath, toolArg)
+        if selectedToolID.isEmpty {
+            copyPrompt()
+        }
     }
 
     private var processingPanel: some View {
@@ -1136,7 +1176,7 @@ private struct WorkspaceIncomingCard: View {
 
             HStack(spacing: 8) {
                 if isRunning {
-                    ProgressView().controlSize(.mini)
+                    SmallProgressIndicator(size: .mini)
                     Text("AI 正在阅读目录并回复…").font(.caption).foregroundStyle(.blue)
                     Button("停止") {
                         model.actions.stopAutoReply(request.id)
@@ -1201,13 +1241,19 @@ private struct WorkspaceIncomingCard: View {
                     .foregroundStyle(.red)
             }
             if let draft = heldDraft {
-                ScrollView {
-                    Text(draft.body)
-                        .font(.caption)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                let draftText = Text(draft.body)
+                    .font(.caption)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Group {
+                    if isSnapshotRender {
+                        draftText
+                    } else {
+                        ScrollView { draftText }
+                            .frame(maxHeight: 110)
+                    }
                 }
-                .frame(maxHeight: 110)
                 .padding(8)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
 
@@ -1575,6 +1621,32 @@ private struct WorkspaceSettingsPane: View {
 
     private var generalCard: some View {
         CardBox {
+            HStack(spacing: 8) {
+                Text("版本 \(model.appVersion.isEmpty ? "开发版" : model.appVersion)")
+                    .font(.callout)
+                Spacer(minLength: 4)
+                switch model.updateState {
+                case .checking:
+                    Text("检查中…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                case .upToDate:
+                    Text("已是最新")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                case .failed(let message):
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.trailing)
+                default:
+                    EmptyView()
+                }
+                Button("检查更新", action: model.actions.checkForUpdates)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            Divider()
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("发送前安全拦截")
@@ -1650,72 +1722,81 @@ private struct WorkspaceSettingsPane: View {
 // MARK: - Right Pane: Projects
 
 private struct WorkspaceProjectsPane: View {
+    @Environment(\.isSnapshotRender) private var isSnapshotRender
     @Bindable var model: InboxModel
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("共享目录")
-                            .font(.title3.weight(.semibold))
-                        Text("即使不共享任何目录，好友也可以自由提问，由你在回复时临时指定文件夹；开启共享后好友可直接按项目提问。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button {
-                        model.actions.addProject()
-                    } label: {
-                        Label("添加目录", systemImage: "plus")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
+        Group {
+            if isSnapshotRender {
+                projectsContent
+            } else {
+                ScrollView { projectsContent }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
 
-                if model.projects.isEmpty {
-                    CardBox {
-                        Text("尚未添加目录，点击右上角「添加目录」选择本地项目文件夹。")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 24)
-                    }
-                } else {
-                    CardBox {
-                        VStack(spacing: 0) {
-                            ForEach(Array(model.projects.enumerated()), id: \.element.id) { index, project in
-                                HStack(spacing: 12) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(project.name)
-                                            .font(.callout.weight(.medium))
-                                        Text(project.path)
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-                                    Spacer()
-                                    NativeSwitchToggle(
-                                        isOn: Binding(
-                                            get: { project.exposed },
-                                            set: { model.actions.setProjectExposed(project.id, $0) }
-                                        )
+    private var projectsContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("共享目录")
+                        .font(.title3.weight(.semibold))
+                    Text("即使不共享任何目录，好友也可以自由提问，由你在回复时临时指定文件夹；开启共享后好友可直接按项目提问。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    model.actions.addProject()
+                } label: {
+                    Label("添加目录", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
+            if model.projects.isEmpty {
+                CardBox {
+                    Text("尚未添加目录，点击右上角「添加目录」选择本地项目文件夹。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 24)
+                }
+            } else {
+                CardBox {
+                    VStack(spacing: 0) {
+                        ForEach(Array(model.projects.enumerated()), id: \.element.id) { index, project in
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(project.name)
+                                        .font(.callout.weight(.medium))
+                                    Text(project.path)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer()
+                                NativeSwitchToggle(
+                                    isOn: Binding(
+                                        get: { project.exposed },
+                                        set: { model.actions.setProjectExposed(project.id, $0) }
                                     )
-                                }
-                                .padding(.vertical, 8)
-                                if index < model.projects.count - 1 {
-                                    Divider()
-                                }
+                                )
+                            }
+                            .padding(.vertical, 8)
+                            if index < model.projects.count - 1 {
+                                Divider()
                             }
                         }
                     }
                 }
             }
-            .padding(20)
-            .frame(maxWidth: 560, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(20)
+        .frame(maxWidth: 560, alignment: .leading)
     }
 }
 
