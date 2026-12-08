@@ -72,7 +72,16 @@ extension NodeHost {
             case is CollabError: failure = HTTPError(.conflict)
             default: failure = HTTPError(.internalServerError)
             }
-            return (try? json(LocalAPI.ErrorBody(error: failure.status.reasonPhrase), status: failure.status)) ?? Response(status: failure.status)
+            let message: String = switch error {
+            case CollabError.outOfScope: "Project not found or not shared by this friend."
+            case CollabError.notPaired: "Not a friend (or the friendship is not accepted yet)."
+            case CollabError.notFound: "Not found."
+            case CollabError.rateLimited: "Too many open requests; try again later."
+            case CollabError.payloadTooLarge: "Question too long."
+            case CollabError.peerUnreachable: "Friend is offline or unreachable."
+            default: failure.status.reasonPhrase
+            }
+            return (try? json(LocalAPI.ErrorBody(error: message), status: failure.status)) ?? Response(status: failure.status)
         }
     }
 

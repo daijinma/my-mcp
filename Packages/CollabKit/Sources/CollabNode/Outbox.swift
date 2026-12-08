@@ -40,8 +40,8 @@ extension NodeHost {
         try secrets.delete("ticket." + peer.id)
     }
 
-    private func refresh(_ peer: Contact) async throws {
-        guard lastRefresh[peer.id].map({ Date().timeIntervalSince($0) >= 300 }) ?? true else { return }
+    func refresh(_ peer: Contact, force: Bool = false) async throws {
+        guard force || lastRefresh[peer.id].map({ Date().timeIntervalSince($0) >= 300 }) ?? true else { return }
         let directory = try await call([DirectoryEntry].self, peer, path: "/v1/directory")
         try await core.updatePeer(peer.id, address: nil, directory: directory, seenAt: Date())
         lastRefresh[peer.id] = Date()

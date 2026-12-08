@@ -9,6 +9,8 @@ struct FriendDetailView: View {
     @State private var copiedRequestID: String?
     @State private var outgoingExpanded = false
     @State private var expandedOutgoingIDs: Set<String> = []
+    @State private var askProject = ""
+    @State private var askText = ""
 
     private var contact: Contact? {
         model.contacts.first { $0.id == contactID }
@@ -38,7 +40,7 @@ struct FriendDetailView: View {
                 }
             }
 
-            PopoverScrollBody(maxHeight: activeGrants.isEmpty ? 436 : 402) {
+            PopoverScrollBody(maxHeight: activeGrants.isEmpty ? 380 : 346) {
                 VStack(alignment: .leading, spacing: 10) {
                     if incoming.isEmpty {
                         Text("暂无收到的提问")
@@ -63,7 +65,55 @@ struct FriendDetailView: View {
                 }
                 .padding(12)
             }
+
+            Divider()
+            composer
         }
+    }
+
+    /// Ask this friend about one of the projects they share. Answers show up under 我问 TA 的.
+    private var composer: some View {
+        let projects = contact?.directory ?? []
+        let question = askText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Group {
+            if projects.isEmpty {
+                Text("TA 还没有共享项目，暂时无法提问")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(alignment: .bottom, spacing: 6) {
+                    Picker("项目", selection: $askProject) {
+                        ForEach(projects, id: \.name) { Text($0.name).tag($0.name) }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
+                    TextField("问 TA 一个问题…", text: $askText, axis: .vertical)
+                        .lineLimit(1...3)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .onSubmit(send)
+                    Button("发送", action: send)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(question.isEmpty)
+                }
+                .onAppear {
+                    if !projects.contains(where: { $0.name == askProject }) { askProject = projects[0].name }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+
+    private func send() {
+        let question = askText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty, !askProject.isEmpty else { return }
+        model.actions.ask(contactID, askProject, question)
+        askText = ""
+        outgoingExpanded = true
     }
 
     private var header: some View {

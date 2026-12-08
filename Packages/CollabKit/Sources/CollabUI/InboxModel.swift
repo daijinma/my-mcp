@@ -22,6 +22,8 @@ public struct InboxActions {
     public var approveSend: (_ requestID: String, _ sha256: String) -> Void = { _, _ in }
     public var rejectDraft: (_ requestID: String) -> Void = { _ in }
     public var revokeGrant: (_ grantID: String) -> Void = { _ in }
+    /// Ask a friend about one of their shared projects (GUI thread = one session per friend).
+    public var ask: (_ contactID: String, _ project: String, _ question: String) -> Void = { _, _, _ in }
 
     public var acceptFriend: (_ contactID: String) -> Void = { _ in }
     public var rejectFriend: (_ contactID: String) -> Void = { _ in }      // also cancels my own `requested` entry

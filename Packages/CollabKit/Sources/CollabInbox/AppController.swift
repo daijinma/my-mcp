@@ -344,6 +344,15 @@ extension AppController {
                 _ = try await app.requireNode().core.revokeGrant(id)
             }
         }
+        actions.ask = { [weak self] id, project, question in
+            self?.perform("无法发送提问。") { app in
+                do {
+                    _ = try await app.requireNode().ask(contactID: id, sessionID: "gui-" + id, project: project, question: question)
+                } catch CollabError.outOfScope {
+                    app.model.lastError = "对方没有共享这个项目。"
+                }
+            }
+        }
         actions.acceptFriend = { [weak self] id in
             self?.perform("无法接受好友请求。") { app in
                 try await app.requireNode().acceptFriend(id)

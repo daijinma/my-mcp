@@ -256,3 +256,17 @@ private final class ChangeFlag: @unchecked Sendable {
         try await until { try await pair.a.core.contacts().first?.address == real }
     }
 }
+
+@Test func askChecksSharedProjectsAndRefreshesDirectoryOnMiss() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, _ in
+        await #expect(throws: CollabError.outOfScope) {
+            _ = try await pair.b.ask(contactID: alice, sessionID: "s", project: "nope", question: "q")
+        }
+        #expect(try await pair.b.core.requests(direction: .outgoing, status: nil).isEmpty)
+        // Alice shares a new project after Bob last refreshed her directory: the ask still goes through.
+        try await pair.a.core.upsertProject(.init(id: "p2", name: "later", description: "", path: pair.dir.path))
+        let r = try await pair.b.ask(contactID: alice, sessionID: "s", project: "later", question: "q")
+        #expect(r.status != .failed)
+    }
+}
