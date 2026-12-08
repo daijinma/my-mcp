@@ -21,6 +21,7 @@ public struct InboxActions {
     public var acceptPairing: (_ contactID: String) -> Void = { _ in }
     public var rejectPairing: (_ contactID: String) -> Void = { _ in }
     public var addProject: () -> Void = {}
+    public var setProjectExposed: (_ projectID: String, _ exposed: Bool) -> Void = { _, _ in }
     public var quit: () -> Void = {}
     public init() {}
 }
@@ -42,4 +43,14 @@ public final class InboxModel {
     public init() {}
 
     public func contactName(_ id: String) -> String { contacts.first { $0.id == id }?.name ?? "Unknown" }
+
+    public var pendingBadgeCount: Int { pending.count + reviews.count }
+
+    public var pendingPairings: [Contact] { contacts.filter { $0.status == .pending } }
+
+    public var knownContacts: [Contact] { contacts.filter { $0.status != .pending } }
+
+    public func activeSessions(for contactID: String) -> [Grant] {
+        sessions.filter { $0.contactID == contactID && $0.revokedAt == nil }
+    }
 }
