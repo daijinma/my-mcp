@@ -4,6 +4,7 @@ import CollabNode
 import CollabUI
 import OSLog
 import ServiceManagement
+import SwiftUI
 import UserNotifications
 
 @MainActor
@@ -13,6 +14,7 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
     private let logger = Logger(subsystem: "CollabInbox", category: "App")
     private var node: NodeHost?
     private var cachedFriendLink = ""
+    private var mainWindow: NSWindow?
     private var refreshTimer: Timer?
     private var refreshTask: Task<Void, Never>?
     private var refreshPending = false
@@ -74,12 +76,34 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         RunLoop.main.add(timer, forMode: .common)
         refreshTimer = timer
 
+        showMainWindow()
         let startup = setServiceRunning(true)
         Task {
             await startup?.value
             launchFinished = true
             confirmOpenedLinks()
         }
+    }
+
+    /// Double-clicking the app while it runs: show the window, since the menu bar icon may sit under the notch.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow()
+        return true
+    }
+
+    /// Same content as the menu bar popover, in a normal window.
+    /// ponytail: also opens on login launch; suppress it there if that gets annoying.
+    func showMainWindow() {
+        if mainWindow == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: MenuBarRoot(model: model)))
+            window.title = "协作信箱"
+            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            mainWindow = window
+        }
+        NSApp.activate()
+        mainWindow?.makeKeyAndOrderFront(nil)
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {

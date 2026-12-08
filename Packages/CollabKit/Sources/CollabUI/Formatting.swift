@@ -177,11 +177,12 @@ struct PopoverScrollBody<Content: View>: View {
             ViewThatFits(in: .vertical) {
                 content()
                     .frame(maxWidth: .infinity, alignment: .leading)
+                // Fixed height: a ScrollView has no ideal height and collapses in popovers/windows otherwise.
                 ScrollView {
                     content()
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: maxHeight)
+                .frame(height: maxHeight)
             }
         }
     }
