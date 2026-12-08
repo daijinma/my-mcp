@@ -33,7 +33,7 @@ enum PeerClient {
     }
 
     static func exchange(address: String, fingerprint: String, path: String, method: String = "GET",
-                         token: String? = nil, body: Data? = nil) async throws -> (Data, Int) {
+                         token: String? = nil, body: Data? = nil, selfAddress: String? = nil) async throws -> (Data, Int) {
         guard var c = endpoint(address) else { throw URLError(.badURL) }
         c.path = path
         guard let url = c.url else { throw URLError(.badURL) }
@@ -43,6 +43,8 @@ enum PeerClient {
         request.httpBody = body
         if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        // Lets friends follow DHCP/VPN address changes; identity stays the pinned fingerprint + token.
+        if let selfAddress { request.setValue(selfAddress, forHTTPHeaderField: PeerClient.addressHeader) }
         let config = URLSessionConfiguration.ephemeral
         config.urlCredentialStorage = nil
         config.urlCache = nil
@@ -53,10 +55,12 @@ enum PeerClient {
         return (data, response.statusCode)
     }
 
+    static let addressHeader = "X-Collab-Address"
+
     static func call<T: Decodable & Sendable>(_ type: T.Type, peer: Contact, path: String, method: String = "GET",
-                                   token: String? = nil, body: Data? = nil) async throws -> T {
+                                   token: String? = nil, body: Data? = nil, selfAddress: String? = nil) async throws -> T {
         let (data, status) = try await exchange(address: peer.address, fingerprint: peer.nodeID, path: path,
-                                                method: method, token: token, body: body)
+                                                method: method, token: token, body: body, selfAddress: selfAddress)
         switch status {
         case 200..<300: return try LocalAPI.decoder.decode(type, from: data)
         case 401: throw CollabError.notPaired

@@ -246,3 +246,13 @@ private final class ChangeFlag: @unchecked Sendable {
     let reopened = try NodeHost(config: config, secrets: secrets)
     #expect(host.fingerprint == reopened.fingerprint)
 }
+
+@Test func friendAddressFollowsReportedAddress() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, bob in
+        let real = try #require(try await pair.a.core.contacts().first).address
+        try await pair.a.core.updatePeer(bob, address: "127.0.0.1:1", directory: nil, seenAt: nil)   // Bob's IP "changed"
+        _ = try await pair.b.ask(contactID: alice, sessionID: "s", project: "main", question: "where?")
+        try await until { try await pair.a.core.contacts().first?.address == real }
+    }
+}

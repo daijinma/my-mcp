@@ -105,6 +105,7 @@ extension NodeHost {
 
     private func call<T: Decodable & Sendable>(_ type: T.Type, _ peer: Contact, path: String, method: String = "GET", body: Data? = nil) async throws -> T {
         guard let token = try secrets.string("peer-token." + peer.id) else { throw CollabError.notPaired }
-        return try await PeerClient.call(type, peer: peer, path: path, method: method, token: token, body: body)
+        return try await PeerClient.call(type, peer: peer, path: path, method: method, token: token, body: body,
+                                         selfAddress: address)
     }
 }

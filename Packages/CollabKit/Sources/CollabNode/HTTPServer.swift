@@ -1,6 +1,7 @@
 import CollabCore
 import Foundation
 import Hummingbird
+import HTTPTypes
 import HummingbirdTLS
 
 private struct ConnectionContext: RequestContext {
@@ -115,7 +116,8 @@ extension NodeHost {
             }
         }
         guard let token, let peer = try await core.authenticate(token: token) else { throw HTTPError(.unauthorized) }
-        try await core.updatePeer(peer.id, address: nil, directory: nil, seenAt: Date())
+        let reported = request.headers[HTTPField.Name(PeerClient.addressHeader)!].flatMap { PeerClient.endpoint($0) != nil ? $0 : nil }
+        try await core.updatePeer(peer.id, address: reported != peer.address ? reported : nil, directory: nil, seenAt: Date())
         if method == .get, path == ["directory"] {
             return try await json(core.projects().filter(\.exposed).map { DirectoryEntry(name: $0.name, description: $0.description) })
         }

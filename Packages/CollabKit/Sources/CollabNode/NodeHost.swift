@@ -178,8 +178,14 @@ public actor NodeHost {
         }
     }
 
-    private func discovered(_ nodes: [NearbyNode]) {
+    private func discovered(_ nodes: [NearbyNode]) async {
         candidates = nodes
+        if let friends = try? await core.contacts() {
+            for node in nodes {
+                guard let friend = friends.first(where: { $0.nodeID == node.fingerprint }), friend.address != node.address else { continue }
+                try? await core.updatePeer(friend.id, address: node.address, directory: nil, seenAt: nil)
+            }
+        }
         changed()
     }
 

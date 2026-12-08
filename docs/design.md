@@ -37,6 +37,15 @@ Bob clicks Add → Bob's node calls `POST /v1/friend-requests {name, address, fi
 stored as SHA-256 hashes. Unknown tokens reach only `/v1/health` and `/v1/friend-requests`.
 Accepted risk: the fingerprint from Bonjour or a link is trust-on-first-use; the app shows it for optional out-of-band checks.
 
+**Addresses are routes, not identity.** A friend is the pinned fingerprint + token; the stored `host:port` is only where to
+reach them now. It self-heals: every authenticated call carries `X-Collab-Address` (the caller's current address) and the
+receiver updates its record; a Bonjour sighting of a known fingerprint at a new address updates it too. Friends call each
+other at least every 5 min (directory refresh), so a changed IP propagates within minutes. Not covered: both sides change
+address while unable to reach each other (re-add by link). The UI shows names, not IPs.
+
+**App presence.** Regular app with a Dock icon plus the menu bar extra (the menu bar icon can sit under the notch). Launch
+and Dock click open the main window; closing it keeps the service running; Quit stops it.
+
 **Peer TLS.** Server: Hummingbird + NIOSSL with a self-signed P-256 certificate (key in Keychain). Client: `URLSession` with a
 delegate that compares the server certificate SHA-256 with the stored fingerprint (no hostname check). Client identity is the
 bearer token, not a client certificate.

@@ -47,7 +47,7 @@ public struct MenuBarRoot: View {
             }
         }
         .frame(width: 340)
-        .frame(maxHeight: 480)
+        .frame(maxHeight: 480, alignment: .top)
         .background(snapshotRender ? Color(nsColor: .windowBackgroundColor) : Color.clear)
         .environment(\.isSnapshotRender, snapshotRender)
     }
@@ -125,8 +125,9 @@ private struct FriendsListView: View {
                     .lineLimit(1)
                 HStack(spacing: 5) {
                     OnlineDot(online: model.serviceOnline)
-                    Text(model.address.isEmpty ? (model.serviceOnline ? "运行中" : "已停止") : model.address)
-                        .font(.caption.monospaced())
+                    // Friends find me by fingerprint; the IP is only the current route, so it is not shown here.
+                    Text(model.serviceOnline ? "在线" : "已停止")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }

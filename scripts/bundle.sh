@@ -47,7 +47,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
-  <key>LSUIElement</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>协作信箱需要访问局域网，以便同事的 Mac 找到你并发送问题。</string>
   <key>NSBonjourServices</key><array><string>_collabinbox._tcp</string></array>
   <key>CFBundleURLTypes</key><array><dict>
