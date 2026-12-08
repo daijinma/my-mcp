@@ -148,7 +148,7 @@ public enum Prompt {
                               history: [LocalAPI.HistoryItem] = []) -> String {
         let projectName = request.project.isEmpty ? URL(fileURLWithPath: projectPath).lastPathComponent : request.project
         return """
-        A teammate asked my Collab Inbox a question. Answer it from the project files, read-only.
+        A teammate asked me a question through MyMCP. Answer it from the project files, read-only.
 
         - Request ID: \(request.id)
         - From: \(contactName)

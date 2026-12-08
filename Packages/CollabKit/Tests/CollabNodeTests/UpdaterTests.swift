@@ -62,17 +62,30 @@ struct UpdaterTests {
         }
     }
 
-    @Test func verifiesSignedAppWithMatchingBundleID() throws {
+    // Ad-hoc fixtures have no team ID: a newer, validly signed app still must not self-install without a trust anchor.
+    @Test func rejectsNewerAppWhenRunningAppHasNoTeam() throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let current = try makeApp("Current", id: "test.updater.app", in: directory)
-        let candidate = try makeApp("Candidate", id: "test.updater.app", in: directory)
+        let candidate = try makeApp("Candidate", id: "test.updater.app", version: "1.3.0", in: directory)
         let zip = try archive(candidate, in: directory)
 
-        let app = try Updater.unpackAndVerify(zip: zip, against: current)
-        defer { try? FileManager.default.removeItem(at: app.deletingLastPathComponent()) }
-        #expect(app.lastPathComponent == "Candidate.app")
-        #expect(Bundle(url: app)?.bundleIdentifier == "test.updater.app")
+        #expect(throws: UpdateError.bundleMismatch("unsigned")) {
+            try Updater.unpackAndVerify(zip: zip, against: current)
+        }
+    }
+
+    @Test(arguments: ["1.2.0", "1.1.9"])
+    func rejectsAppThatIsNotNewer(_ version: String) throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let current = try makeApp("Current", id: "test.updater.app", in: directory)
+        let candidate = try makeApp("Candidate", id: "test.updater.app", version: version, in: directory)
+        let zip = try archive(candidate, in: directory)
+
+        #expect(throws: UpdateError.bundleMismatch("version")) {
+            try Updater.unpackAndVerify(zip: zip, against: current)
+        }
     }
 
     @Test func rejectsSignedAppWithDifferentBundleID() throws {
@@ -106,13 +119,14 @@ struct UpdaterTests {
         return url
     }
 
-    private func makeApp(_ name: String, id: String, in directory: URL) throws -> URL {
+    private func makeApp(_ name: String, id: String, version: String = "1.2.0", in directory: URL) throws -> URL {
         let app = directory.appendingPathComponent("\(name).app", isDirectory: true)
         let contents = app.appendingPathComponent("Contents", isDirectory: true)
         let executables = contents.appendingPathComponent("MacOS", isDirectory: true)
         try FileManager.default.createDirectory(at: executables, withIntermediateDirectories: true)
         let plist = try PropertyListSerialization.data(
-            fromPropertyList: ["CFBundleIdentifier": id, "CFBundleExecutable": "fixture", "CFBundlePackageType": "APPL"],
+            fromPropertyList: ["CFBundleIdentifier": id, "CFBundleExecutable": "fixture", "CFBundlePackageType": "APPL",
+                                "CFBundleShortVersionString": version],
             format: .xml, options: 0
         )
         try plist.write(to: contents.appendingPathComponent("Info.plist"))

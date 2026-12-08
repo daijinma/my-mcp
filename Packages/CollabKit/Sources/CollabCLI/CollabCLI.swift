@@ -1,7 +1,7 @@
 import CollabCore
 import Foundation
 
-/// `collab` — talks to the running Collab Inbox app through the local API (CollabCore/LocalAPI.swift).
+/// `collab` — talks to the running MyMCP app through the local API (CollabCore/LocalAPI.swift).
 /// There are no allow / deny / send-held / friend-accept commands by design.
 ///
 ///   collab status

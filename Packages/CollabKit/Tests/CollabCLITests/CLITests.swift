@@ -143,7 +143,7 @@ import Testing
         let mcp = CollabMCP(sessionID: "mcp-test") { try LocalClient(dataDirectory: directory) }
         let result = await mcp.call(.init(name: "list_contacts"))
         #expect(result.isError == true)
-        #expect(result.content == [.text(text: "Collab Inbox is not running on this Mac.", annotations: nil, _meta: nil)])
+        #expect(result.content == [.text(text: "MyMCP is not running on this Mac.", annotations: nil, _meta: nil)])
     }
 
     @Test func toolSchemas() {

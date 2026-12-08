@@ -115,6 +115,14 @@ extension PermissionMode {
 // MARK: - Formatting Helpers
 
 enum UIFormat {
+    /// "d4e5 f6a7 b8c9…" — lets the owner tell same-name friend requests apart and compare out of band.
+    static func shortFingerprint(_ nodeID: String) -> String {
+        let hex = nodeID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hex.count > 12 else { return hex }
+        let head = Array(hex.prefix(12))
+        return stride(from: 0, to: 12, by: 4).map { String(head[$0..<$0 + 4]) }.joined(separator: " ") + "…"
+    }
+
     /// Online threshold per v2 spec: last seen < 2 min = online.
     static func isOnline(_ lastSeenAt: Date?, now: Date = Date()) -> Bool {
         guard let lastSeenAt else { return false }

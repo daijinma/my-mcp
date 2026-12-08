@@ -401,6 +401,15 @@ extension AppController {
                 _ = try await node.core.decide(requestID: id, decision, channel: .gui,
                                                folderPath: folderPath, aiTool: aiToolID)
                 await node.scheduleAutoReplies()
+                // Manual answer: copy the prompt only now, so it names the folder that was just approved.
+                if aiToolID == "manual", decision != .deny {
+                    await app.reloadModel()
+                    let prompt = app.model.actions.prompt(id)
+                    if !prompt.isEmpty {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(prompt, forType: .string)
+                    }
+                }
             }
         }
         actions.prompt = { [weak self] id in

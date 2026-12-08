@@ -93,9 +93,15 @@ public enum Updater {
             guard let id = Bundle(url: current)?.bundleIdentifier, Bundle(url: app)?.bundleIdentifier == id else {
                 throw UpdateError.bundleMismatch("bundle id")
             }
-            if let currentTeam = try signingTeam(for: current), try signingTeam(for: app) != currentTeam {
-                throw UpdateError.bundleMismatch("team")
+            // A stale or wrong zip must not downgrade the app or loop on the same update.
+            guard let newVersion = shortVersion(app), let currentVersion = shortVersion(current),
+                  isNewer(newVersion, than: currentVersion) else {
+                throw UpdateError.bundleMismatch("version")
             }
+            // The running app's team ID is the trust anchor. Ad-hoc builds have none, so they never self-install
+            // (the caller falls back to the release page).
+            guard let currentTeam = try signingTeam(for: current) else { throw UpdateError.bundleMismatch("unsigned") }
+            guard try signingTeam(for: app) == currentTeam else { throw UpdateError.bundleMismatch("team") }
             return app
         } catch {
             try? files.removeItem(at: directory)
@@ -196,6 +202,10 @@ public enum Updater {
         return process.terminationStatus == 0
     }
 
+    private static func shortVersion(_ app: URL) -> String? {
+        Bundle(url: app)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    }
+
     private static func signingTeam(for app: URL) throws -> String? {
         var code: SecStaticCode?
         var information: CFDictionary?
@@ -218,8 +228,13 @@ public enum Updater {
             /bin/mv "$backup" "$2"
             exit 1
         fi
-        /bin/rm -rf "$backup"
         /usr/bin/xattr -dr com.apple.quarantine "$2" || true
-        /usr/bin/open "$2"
+        # Keep the old app until the new one launches; if it does not, put the old one back and open it.
+        if /usr/bin/open "$2"; then
+            /bin/rm -rf "$backup"
+        else
+            /bin/rm -rf "$2" && /bin/mv "$backup" "$2"
+            /usr/bin/open "$2"
+        fi
         """
 }

@@ -8,7 +8,7 @@ enum CLIError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .notRunning: "Collab Inbox is not running (start the app)."
+        case .notRunning: "MyMCP is not running (start the app)."
         case let .usage(message), let .api(message): message
         }
     }
@@ -37,11 +37,11 @@ struct LocalClient: Sendable {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             throw CLIError.notRunning
         } catch {
-            throw CLIError.api("Could not read Collab Inbox local configuration.")
+            throw CLIError.api("Could not read MyMCP local configuration.")
         }
         guard let config = try? LocalAPI.decoder.decode(LocalAPI.LocalConfig.self, from: data),
               (1...65535).contains(config.port), !config.token.isEmpty else {
-            throw CLIError.api("Invalid Collab Inbox local configuration.")
+            throw CLIError.api("Invalid MyMCP local configuration.")
         }
         self.init(config: config, transport: transport)
     }
@@ -98,7 +98,7 @@ struct LocalClient: Sendable {
         if let wait {
             endpoint.queryItems = [URLQueryItem(name: "wait", value: String(wait))]
         }
-        guard let url = endpoint.url else { throw CLIError.api("Invalid Collab Inbox endpoint.") }
+        guard let url = endpoint.url else { throw CLIError.api("Invalid MyMCP endpoint.") }
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         if let wait {
@@ -120,7 +120,7 @@ struct LocalClient: Sendable {
         }
         guard (200...299).contains(response.statusCode) else {
             let body = try? LocalAPI.decoder.decode(LocalAPI.ErrorBody.self, from: data)
-            throw CLIError.api(body?.error ?? "Collab Inbox returned HTTP \(response.statusCode).")
+            throw CLIError.api(body?.error ?? "MyMCP returned HTTP \(response.statusCode).")
         }
         let value = try LocalAPI.decoder.decode(Value.self, from: data)
         return LocalResponse(value: value, raw: data)
@@ -129,7 +129,7 @@ struct LocalClient: Sendable {
     private static func urlSession(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await URLSession.shared.data(for: request, delegate: RejectRedirects())
         guard let response = response as? HTTPURLResponse else {
-            throw CLIError.api("Invalid HTTP response from Collab Inbox.")
+            throw CLIError.api("Invalid HTTP response from MyMCP.")
         }
         return (data, response)
     }

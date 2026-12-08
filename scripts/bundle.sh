@@ -11,16 +11,19 @@ PKG=$ROOT/Packages/CollabKit
 APP=$ROOT/build/MyMCP.app
 # ponytail: bundle ID, data dir, keychain service and collabinbox:// stay from the old name so installs keep identity and friends.
 BUNDLE_ID=${BUNDLE_ID:-dev.collabinbox.app}
-VERSION=${VERSION:-$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')}
+TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
+VERSION=${VERSION:-${TAG#v}}
 VERSION=${VERSION:-0.0.0}
 SIGN_ID=${SIGN_ID:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development[^"]*\)".*/\1/p' | head -1)}
 SIGN_ID=${SIGN_ID:--}
 
 # ponytail: global git config sets safe.bareRepository=explicit, which breaks SwiftPM checkouts; scoped to this build only.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.bareRepository GIT_CONFIG_VALUE_0=all
-swift build -c release --package-path "$PKG" --product MyMCP
-swift build -c release --package-path "$PKG" --product collab
-BIN=$(swift build -c release --package-path "$PKG" --show-bin-path)
+# Universal (arm64 + x86_64) so one release zip runs on Apple Silicon and Intel Macs.
+ARCHS=(--arch arm64 --arch x86_64)
+swift build -c release "${ARCHS[@]}" --package-path "$PKG" --product MyMCP
+swift build -c release "${ARCHS[@]}" --package-path "$PKG" --product collab
+BIN=$(swift build -c release "${ARCHS[@]}" --package-path "$PKG" --show-bin-path)
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

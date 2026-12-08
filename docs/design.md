@@ -13,8 +13,9 @@ Product name: **MyMCP** (`MyMCP.app`). Former working name 协作信箱 / `Colla
 - **Approval card.** One summary line (AI tool + folder, "更改" expands pickers) and Deny / Allow-and-reply split button
   (menu: allow today / allow always). Replaces the per-card three-way permission control.
 - **Updates.** The app checks `github.com/daijinma/my-mcp` `releases/latest` at launch and daily. Install downloads the
-  `.zip` asset, verifies the signature, bundle ID and team ID against the running app, swaps the bundle after quit and
-  relaunches. If the app folder is not writable, it opens the release page instead.
+  `.zip` asset, verifies the signature, bundle ID, a strictly newer version and the running app's team ID, swaps the
+  bundle after quit and relaunches (the old bundle is restored if the new one fails to open). Builds without a team ID
+  (ad-hoc) and non-writable app folders open the release page instead. Release zips are universal (arm64 + x86_64).
 - **Versioning.** App version = git tag (`vX.Y.Z`); `scripts/release.sh X.Y.Z` tags, builds, zips and publishes the release.
 
 ## 0. Revision 1.1 (owner feedback; supersedes the sections named below)

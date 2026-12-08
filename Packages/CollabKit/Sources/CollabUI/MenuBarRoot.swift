@@ -90,9 +90,14 @@ public struct MenuBarRoot: View {
 
             ForEach(requests) { contact in
                 HStack(spacing: 6) {
-                    Text(contact.name)
-                        .font(.callout)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(contact.name)
+                            .font(.callout)
+                            .lineLimit(1)
+                        Text(UIFormat.shortFingerprint(contact.nodeID))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer(minLength: 4)
                     Button("拒绝") { model.actions.rejectFriend(contact.id) }
                         .buttonStyle(.bordered)

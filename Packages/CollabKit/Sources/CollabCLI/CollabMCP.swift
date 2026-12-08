@@ -16,7 +16,7 @@ struct CollabMCP: Sendable {
     static let tools: [Tool] = [
         tool("list_contacts", "List friends, their projects, and when they were last seen."),
         tool(
-            "ask", "Ask a teammate's Collab Inbox. The owner may need to approve. Call get_reply for the answer.",
+            "ask", "Ask a teammate through MyMCP. The owner may need to approve. Call get_reply for the answer.",
             properties: ["contact": string, "project": string, "question": string],
             required: ["contact", "project", "question"]
         ),
@@ -142,10 +142,10 @@ struct CollabMCP: Sendable {
                 throw CLIError.usage("Unknown tool: \(params.name).")
             }
         } catch CLIError.notRunning {
-            return result("Collab Inbox is not running on this Mac.", isError: true)
+            return result("MyMCP is not running on this Mac.", isError: true)
         } catch {
             let message = error.localizedDescription.split(whereSeparator: \.isNewline).joined(separator: " ")
-            return result(message.isEmpty ? "Collab Inbox tool failed." : message, isError: true)
+            return result(message.isEmpty ? "MyMCP tool failed." : message, isError: true)
         }
     }
 

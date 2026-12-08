@@ -1,7 +1,7 @@
 import CollabCore
 import SwiftUI
 
-/// Spacious, minimalist two-column macOS window for Collab Inbox.
+/// Spacious, minimalist two-column macOS window for MyMCP.
 public struct MainWindowView: View {
     @Bindable var model: InboxModel
     @State private var selection: WorkspaceSelection?
@@ -263,6 +263,10 @@ private struct WorkspaceSidebar: View {
                     Text(contact.name)
                         .font(.callout.weight(.medium))
                         .lineLimit(1)
+                    Text(UIFormat.shortFingerprint(contact.nodeID))
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .help("对方证书指纹，可与对方核对")
                     HStack(spacing: 6) {
                         Button("拒绝") { model.actions.rejectFriend(contact.id) }
                             .buttonStyle(.bordered)
@@ -1096,7 +1100,8 @@ private struct WorkspaceIncomingCard: View {
         let toolArg = selectedToolID.isEmpty ? "manual" : selectedToolID
         model.actions.decideWithOptions(request.id, decision, selectedFolderPath, toolArg)
         if selectedToolID.isEmpty {
-            copyPrompt()
+            // The app copies the prompt once the decision is stored (it must name the approved folder).
+            onToast("提示词已复制，粘贴到 AI 工具中即可回复")
         }
     }
 
