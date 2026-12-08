@@ -9,6 +9,7 @@ public struct CoreConfig: Sendable {
     public var maxOpenRequestsPerContact = 20
     public var maxQuestionBytes = 16 * 1024
     public var temporaryGrant: TimeInterval = 8 * 3600
+    public var enforceSafetyHold = true
     public init() {}
 }
 
@@ -18,11 +19,17 @@ public actor Core {
     let store: Store
     let config: CoreConfig
     let clock: @Sendable () -> Date
+    private var safetyHoldEnabled: Bool
 
     public init(store: Store, config: CoreConfig = .init(), clock: @escaping @Sendable () -> Date = { Date() }) {
         self.store = store
         self.config = config
         self.clock = clock
+        self.safetyHoldEnabled = config.enforceSafetyHold
+    }
+
+    public func setSafetyHoldEnabled(_ enabled: Bool) {
+        safetyHoldEnabled = enabled
     }
 
     // MARK: Setup (owner)
@@ -65,8 +72,10 @@ public actor Core {
             if let clientRequestID, let existing = try incoming.filter(Column("client_request_id") == clientRequestID).fetchOne(db) {
                 return existing
             }
-            guard try Project.filter(Column("name") == project).fetchOne(db)?.exposed == true else {
-                throw CollabError.outOfScope
+            if !project.isEmpty {
+                guard try Project.filter(Column("name") == project).fetchOne(db)?.exposed == true else {
+                    throw CollabError.outOfScope
+                }
             }
             guard question.utf8.count <= config.maxQuestionBytes else { throw CollabError.payloadTooLarge }
             let open = try incoming
@@ -77,7 +86,7 @@ public actor Core {
                                   project: project, question: question, status: .received, createdAt: now,
                                   expiresAt: now + config.approvalTTL, clientRequestID: clientRequestID)
             let grants = try Grant
-                .filter(Column("contact_id") == contactID && Column("project") == project && Column("revoked_at") == nil)
+                .filter(Column("contact_id") == contactID && Column("revoked_at") == nil)
                 .order(Column("created_at").desc, Column("rowid").desc)
                 .fetchAll(db)
             var event = RequestEvent.needsApproval
@@ -88,6 +97,12 @@ public actor Core {
                 grant.lastUsedAt = now
                 try grant.update(db)
                 request.grantID = grantID
+                if let grantFolder = grant.folderPath, !grantFolder.isEmpty {
+                    request.folderPath = grantFolder
+                }
+                if let grantTool = grant.aiTool, !grantTool.isEmpty {
+                    request.aiTool = grantTool
+                }
                 event = .grantMatched
             }
             let from = request.status
@@ -143,9 +158,12 @@ public actor Core {
 
     // MARK: Owner decisions (admin channel only)
 
-    /// allowOnce → `once` grant bound to this request; allowSession → `session` grant (idle + cap from config).
+    /// allowOnce → `once` grant bound to this request; allowSession → `session` grant (idle + cap from config);
+    /// allowToday → valid until end of local day; allowAlways → permanent until revoked.
+    /// Optionally binds a specific local `folderPath` and `aiTool` to both the request and grant.
     /// Records an Approval(stage: .process).
-    public func decide(requestID: String, _ decision: Decision, channel: ApprovalChannel) throws -> Request {
+    public func decide(requestID: String, _ decision: Decision, channel: ApprovalChannel,
+                       folderPath: String? = nil, aiTool: String? = nil) throws -> Request {
         let now = clock()
         return try store.db.write { db in
             var request = try requireRequest(db, id: requestID)
@@ -153,20 +171,31 @@ public actor Core {
             let event = RequestEvent.decided(decision)
             try request.apply(event)
             guard now < request.expiresAt else { throw CollabError.expired }
+            let cleanFolder = folderPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedFolder = (cleanFolder?.isEmpty == false) ? cleanFolder : nil
+            let cleanTool = aiTool?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedTool = (cleanTool?.isEmpty == false) ? cleanTool : nil
             if decision != .deny {
                 let century: TimeInterval = 100 * 365 * 86_400
+                let startOfToday = Calendar.current.startOfDay(for: now)
+                let endOfToday = Calendar.current.date(byAdding: .day, value: 1, to: startOfToday) ?? now + 86_400
+                let remainingToday = max(60, endOfToday.timeIntervalSince(now))
                 let (kind, session, expires, idle): (GrantKind, String, Date, TimeInterval) = switch decision {
                 case .allowSession: (.session, request.sessionID, now + config.sessionCap, config.sessionIdle)
                 case .allowTemporary: (.temporary, "*", now + config.temporaryGrant, config.temporaryGrant)
+                case .allowToday: (.today, "*", endOfToday, remainingToday)
                 case .allowAlways: (.always, "*", now + century, century)
                 default: (.once, request.sessionID, request.expiresAt, config.approvalTTL)
                 }
                 let grant = Grant(id: ulid(at: now), contactID: request.contactID, sessionID: session,
                                   project: request.project, kind: kind,
                                   requestID: kind == .once ? requestID : nil, createdAt: now,
-                                  expiresAt: expires, idleTimeout: idle, lastUsedAt: now)
+                                  expiresAt: expires, idleTimeout: idle, lastUsedAt: now,
+                                  folderPath: normalizedFolder, aiTool: normalizedTool)
                 try grant.insert(db)
                 request.grantID = grant.id
+                if let normalizedFolder { request.folderPath = normalizedFolder }
+                if let normalizedTool { request.aiTool = normalizedTool }
             }
             try request.update(db)
             try Approval(id: ulid(at: now), requestID: requestID, stage: .process, decision: decision.rawValue,
@@ -239,10 +268,29 @@ public actor Core {
             var mode = ReplyMode.reviewed
             if let grantID = request.grantID, let grant = try Grant.fetchOne(db, key: grantID) {
                 mode = grant.kind == .once ? .reviewed : .sessionAuto
+                let resolvedProject: Project?
+                if let assignedFolder = request.folderPath, !assignedFolder.isEmpty {
+                    if let matching = try Project.filter(Column("path") == assignedFolder).fetchOne(db) {
+                        resolvedProject = matching
+                    } else {
+                        resolvedProject = Project(
+                            id: "assigned",
+                            name: request.project.isEmpty ? URL(fileURLWithPath: assignedFolder).lastPathComponent : request.project,
+                            description: "",
+                            path: assignedFolder,
+                            excludes: [],
+                            exposed: true
+                        )
+                    }
+                } else if let matching = try Project.filter(Column("name") == request.project).fetchOne(db), matching.exposed {
+                    resolvedProject = matching
+                } else {
+                    resolvedProject = nil
+                }
                 if Policy.isActive(grant, at: now),
-                   let project = try Project.filter(Column("name") == request.project).fetchOne(db), project.exposed,
+                   let project = resolvedProject,
                    try Contact.fetchOne(db, key: request.contactID)?.status == .active,
-                   Policy.canAutoSend(draft, grant: grant, project: project) {
+                   (!safetyHoldEnabled || Policy.canAutoSend(draft, grant: grant, project: project)) {
                     event = .autoSent
                 }
             }
@@ -267,6 +315,39 @@ public actor Core {
             let request = try requireRequest(db, id: requestID)
             // Executor diagnostics can contain private output. Audit the failure without storing the message.
             return try transition(db, request: request, event: .executorFailed, at: now, actor: "executor")
+        }
+    }
+
+    /// Reassigns the local folder and/or AI tool on an in-progress incoming request (e.g. when a chosen CLI
+    /// is not logged in or hung and the owner switches to another local AI tool to retry).
+    /// If the request uses a recurring grant (`today`/`temporary`/`always`), updates that grant too so
+    /// future auto-replies don't keep failing on the same broken tool.
+    public func reassignProcessing(requestID: String, folderPath: String?, aiTool: String?) throws -> Request {
+        let now = clock()
+        return try store.db.write { db in
+            var request = try requireRequest(db, id: requestID)
+            guard request.status == .processing else {
+                throw CollabError.invalidTransition(from: request.status, event: "reassignProcessing")
+            }
+            if let folder = folderPath?.trimmingCharacters(in: .whitespacesAndNewlines), !folder.isEmpty {
+                request.folderPath = folder
+            }
+            if let tool = aiTool?.trimmingCharacters(in: .whitespacesAndNewlines), !tool.isEmpty {
+                request.aiTool = tool
+            }
+            try request.update(db)
+
+            if let grantID = request.grantID, var grant = try Grant.fetchOne(db, key: grantID),
+               grant.revokedAt == nil, grant.kind != .once {
+                if let folder = request.folderPath, !folder.isEmpty { grant.folderPath = folder }
+                if let tool = request.aiTool, !tool.isEmpty { grant.aiTool = tool }
+                try grant.update(db)
+            }
+            try audit(db, at: now, actor: "owner", requestID: requestID, kind: "reassigned", detail: [
+                "folderPath": request.folderPath ?? "",
+                "aiTool": request.aiTool ?? "",
+            ])
+            return request
         }
     }
 

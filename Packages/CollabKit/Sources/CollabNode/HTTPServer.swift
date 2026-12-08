@@ -133,8 +133,26 @@ extension NodeHost {
         if method == .post, path == ["requests"] {
             let body = try LocalAPI.decoder.decode(Submission.self, from: data)
             guard !body.clientRequestId.isEmpty else { throw HTTPError(.badRequest) }
-            let q = try await core.receive(contactID: peer.id, sessionID: body.sessionId, project: body.project,
+            var q = try await core.receive(contactID: peer.id, sessionID: body.sessionId, project: body.project,
                                            question: body.question, clientRequestID: body.clientRequestId)
+            if q.status == .awaitingApproval,
+               replyDefaults.allowsAutoProcess(),
+               let toolID = replyDefaults.toolID, !toolID.isEmpty, toolID != "manual",
+               command(forToolID: toolID) != nil {
+                let resolvedFolder: String?
+                if !q.project.isEmpty,
+                   let proj = try await core.projects().first(where: { $0.name == q.project && $0.exposed }) {
+                    resolvedFolder = proj.path
+                } else if let defaultFolder = replyDefaults.folderPath, !defaultFolder.isEmpty {
+                    resolvedFolder = defaultFolder
+                } else {
+                    resolvedFolder = nil
+                }
+                if let resolvedFolder {
+                    q = try await core.decide(requestID: q.id, .allowOnce, channel: .gui,
+                                              folderPath: resolvedFolder, aiTool: toolID)
+                }
+            }
             if q.status == .processing { scheduleAutoReplies() }
             return try json(PeerStatus(q))
         }
@@ -191,15 +209,28 @@ extension NodeHost {
             return try await json(info(q))
         case (.post, "requests") where path.count == 3 && path.last == "cancel":
             return try await json(info(cancelOutgoing(path[1])))
+        case (.get, "outgoing") where path.count == 1:
+            let outgoing = try await core.requests(direction: .outgoing, status: nil).prefix(50)
+            var items: [LocalAPI.RequestInfo] = []
+            for q in outgoing {
+                if let item = try? await info(q) { items.append(item) }
+            }
+            return try json(items)
         case (.get, "incoming") where path.count == 1:
             let projects = try await core.projects()
             let contacts = try await core.contacts()
             var items: [LocalAPI.IncomingItem] = []
             for q in try await core.allowedIncoming() {
-                guard let p = projects.first(where: { $0.name == q.project && $0.exposed }),
-                      let c = contacts.first(where: { $0.id == q.contactID && $0.status == .active }) else { continue }
+                guard let c = contacts.first(where: { $0.id == q.contactID && $0.status == .active }) else { continue }
+                let resolvedPath: String?
+                if let folder = q.folderPath, !folder.isEmpty {
+                    resolvedPath = folder
+                } else {
+                    resolvedPath = projects.first(where: { $0.name == q.project && $0.exposed })?.path
+                }
+                guard let projectPath = resolvedPath else { continue }
                 let history = try await core.history(contactID: q.contactID, project: q.project, before: q.id)
-                items.append(.init(id: q.id, from: c.name, project: q.project, projectPath: p.path, question: q.question,
+                items.append(.init(id: q.id, from: c.name, project: q.project, projectPath: projectPath, question: q.question,
                                    history: history.isEmpty ? nil : history))
             }
             return try json(items)

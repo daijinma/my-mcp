@@ -36,12 +36,24 @@ private func runSnapshots(outputDirPath: String) throws {
             AnyView(MenuBarRoot(model: previewModel, initialRoute: .projects, snapshotRender: true))
         ),
         (
+            "ui-settings.png",
+            AnyView(MenuBarRoot(model: previewModel, initialRoute: .settings, snapshotRender: true))
+        ),
+        (
             "ui-empty.png",
             AnyView(MenuBarRoot(model: emptyModel, initialRoute: .friends, snapshotRender: true))
         ),
         (
             "ui-offline.png",
             AnyView(MenuBarRoot(model: offlineModel, initialRoute: .friends, snapshotRender: true))
+        ),
+        (
+            "ui-main-chat.png",
+            AnyView(MainWindowView(model: previewModel, initialSelection: .friend("c-linxi"), snapshotRender: true))
+        ),
+        (
+            "ui-main-settings.png",
+            AnyView(MainWindowView(model: previewModel, initialSelection: .settings, snapshotRender: true))
         ),
     ]
 

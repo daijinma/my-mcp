@@ -79,6 +79,18 @@ struct CollabCLI {
                 return items.map { "\($0.id) from \($0.from) — \($0.project) (\($0.projectPath))\n\($0.question)" }
                     .joined(separator: "\n\n")
             }
+        case .outgoing:
+            return try await output(client.outgoing(), args) { items in
+                if items.isEmpty { return "No outgoing requests." }
+                return items.map { item in
+                    var block = ["\(item.id) to \(item.contact)\(item.project.isEmpty ? "" : " (\(item.project))") — \(item.status.rawValue)", "Q: \(item.question)"]
+                    if let answer = item.answer { block.append("A: \(answer)") }
+                    if let sources = item.sources, !sources.isEmpty {
+                        block.append("Sources: " + sources.joined(separator: ", "))
+                    }
+                    return block.joined(separator: "\n")
+                }.joined(separator: "\n\n")
+            }
         case let .reply(id, answer, sources):
             let body = try LocalAPI.ReplyBody(answer: answer.read(), sources: sources)
             return try await output(client.reply(id, body), args, format: formatRequest)

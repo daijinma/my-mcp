@@ -4,20 +4,27 @@ public enum PolicyResult: Equatable, Sendable { case autoProcess(grantID: String
 
 public enum Policy {
     /// A grant matches when it is not revoked, now < expiresAt, now - lastUsedAt < idleTimeout,
-    /// and contact + project match. `session` also needs the same session; `temporary`/`always` cover any session;
-    /// `once` matches only its own requestID.
+    /// and contact + project match. `session` also needs the same session; `temporary`/`today`/`always` cover any session;
+    /// `once` matches only its own requestID. When a request has no project specified (`""`), a contact's
+    /// `today`/`always` grant (or empty-project grant) also matches.
     public static func evaluate(_ request: Request, grants: [Grant], now: Date) -> PolicyResult {
         guard let grant = grants.first(where: {
             isActive($0, at: now) && $0.contactID == request.contactID &&
-                $0.project == request.project && {
+                projectMatches(requestProject: request.project, grant: $0) && {
                     switch $0.kind {
                     case .session: $0.sessionID == request.sessionID
-                    case .temporary, .always: true
+                    case .temporary, .today, .always: true
                     case .once: $0.requestID == request.id
                     }
                 }($0)
         }) else { return .ask }
         return .autoProcess(grantID: grant.id)
+    }
+
+    private static func projectMatches(requestProject: String, grant: Grant) -> Bool {
+        if grant.project == requestProject { return true }
+        if requestProject.isEmpty && (grant.kind == .today || grant.kind == .always) { return true }
+        return false
     }
 
     static func isActive(_ grant: Grant, at now: Date) -> Bool {

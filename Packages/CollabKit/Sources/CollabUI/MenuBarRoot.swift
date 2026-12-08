@@ -6,6 +6,7 @@ public enum PopoverRoute: Equatable, Sendable {
     case friends
     case friendDetail(String)
     case projects
+    case settings
 }
 
 /// Root of the menu bar popover (`MenuBarExtra(...) { MenuBarRoot(model:) }.menuBarExtraStyle(.window)`).
@@ -31,7 +32,8 @@ public struct MenuBarRoot: View {
                 FriendsListView(
                     model: model,
                     onSelectFriend: { route = .friendDetail($0) },
-                    onOpenProjects: { route = .projects }
+                    onOpenProjects: { route = .projects },
+                    onOpenSettings: { route = .settings }
                 )
             case .friendDetail(let contactID):
                 FriendDetailView(
@@ -44,10 +46,15 @@ public struct MenuBarRoot: View {
                     model: model,
                     onBack: { route = .friends }
                 )
+            case .settings:
+                SettingsView(
+                    model: model,
+                    onBack: { route = .friends }
+                )
             }
         }
-        .frame(width: 340)
-        .frame(maxHeight: 480, alignment: .top)
+        .frame(width: 380)
+        .frame(maxHeight: 540, alignment: .top)
         .background(snapshotRender ? Color(nsColor: .windowBackgroundColor) : Color.clear)
         .environment(\.isSnapshotRender, snapshotRender)
     }
@@ -60,13 +67,30 @@ private struct FriendsListView: View {
     @Bindable var model: InboxModel
     let onSelectFriend: (String) -> Void
     let onOpenProjects: () -> Void
+    let onOpenSettings: () -> Void
 
     @State private var showAddLink = false
     @State private var linkInput = ""
     @State private var copiedLinkNotice = false
+    @State private var quickTargetID = ""
+    @State private var quickProject = ""
+    @State private var quickText = ""
+    @State private var lastSentTo: (id: String, name: String)?
+    @FocusState private var quickInputFocused: Bool
 
     private var hasFriends: Bool {
         !model.activeContacts.isEmpty || !model.requestedContacts.isEmpty
+    }
+
+    private var quickTarget: Contact? {
+        model.activeContacts.first(where: { $0.id == quickTargetID }) ?? model.activeContacts.first
+    }
+
+    private var effectiveDefaultPermission: PermissionMode {
+        if model.replyDefaults.permission == .allowToday, !model.replyDefaults.allowsAutoProcess() {
+            return .askEvery
+        }
+        return model.replyDefaults.permission
     }
 
     var body: some View {
@@ -94,12 +118,7 @@ private struct FriendsListView: View {
                 Divider()
             }
 
-            if model.serviceOnline && !model.projects.contains(where: \.exposed) {
-                noProjectsBanner
-                Divider()
-            }
-
-            PopoverScrollBody(maxHeight: model.serviceOnline ? 426 : 396) {
+            PopoverScrollBody(maxHeight: scrollBodyHeight) {
                 VStack(alignment: .leading, spacing: 14) {
                     if !model.pendingContacts.isEmpty {
                         pendingSection
@@ -117,7 +136,24 @@ private struct FriendsListView: View {
                 }
                 .padding(12)
             }
+
+            if !model.activeContacts.isEmpty {
+                Spacer(minLength: 0)
+                if let sent = lastSentTo {
+                    Divider()
+                    sentBanner(sent)
+                }
+                Divider()
+                quickSendComposer
+            }
         }
+        .onAppear { syncQuickTarget() }
+        .onChange(of: model.activeContacts.map(\.id)) { _, _ in syncQuickTarget() }
+    }
+
+    private var scrollBodyHeight: CGFloat {
+        let base: CGFloat = model.activeContacts.isEmpty ? 468 : 374
+        return model.serviceOnline ? base : base - 30
     }
 
     // MARK: Header & Gear Menu
@@ -140,6 +176,21 @@ private struct FriendsListView: View {
 
             Spacer()
 
+            Button(action: onOpenSettings) {
+                HStack(spacing: 4) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.caption2)
+                    Text(effectiveDefaultPermission.zhTitle)
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("默认设置（本地 AI 工具、文件夹、权限）")
+
             if isSnapshotRender {
                 Image(systemName: "gearshape")
                     .font(.body)
@@ -147,22 +198,22 @@ private struct FriendsListView: View {
                     .frame(width: 24, height: 24)
             } else {
                 Menu {
+                    Button("打开大窗口") {
+                        model.actions.openMainWindow()
+                    }
+                    Divider()
+                    Button("默认设置…") {
+                        onOpenSettings()
+                    }
+                    Button("项目…") {
+                        onOpenProjects()
+                    }
+                    Divider()
                     Button("复制我的链接") {
                         copyMyLink()
                     }
                     Button("添加好友…") {
                         showAddLink = true
-                    }
-                    Button("项目…") {
-                        onOpenProjects()
-                    }
-                    Picker("AI 自动回复", selection: Binding(
-                        get: { model.autoReplyPreset ?? "" },
-                        set: { model.actions.setAutoReply($0.isEmpty ? nil : $0) }
-                    )) {
-                        Text("关闭").tag("")
-                        Text("Claude Code").tag("claude")
-                        Text("Codex").tag("codex")
                     }
                     Divider()
                     Toggle(
@@ -192,6 +243,122 @@ private struct FriendsListView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
+    }
+
+    // MARK: Quick Send Composer
+
+    private var quickSendComposer: some View {
+        let active = model.activeContacts
+        let target = quickTarget
+        let projects = target?.directory ?? []
+        let trimmed = quickText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("发给")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Picker("好友", selection: $quickTargetID) {
+                    ForEach(active) { contact in
+                        Text(contact.name).tag(contact.id)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .fixedSize()
+                .onChange(of: quickTargetID) { _, _ in
+                    syncQuickProject()
+                }
+
+                if !projects.isEmpty {
+                    Picker("项目", selection: $quickProject) {
+                        Text("自由提问").tag("")
+                        ForEach(projects, id: \.name) { entry in
+                            Text(entry.name).tag(entry.name)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            HStack(alignment: .bottom, spacing: 6) {
+                TextField("给 \(target?.name ?? "好友") 发消息…", text: $quickText, axis: .vertical)
+                    .lineLimit(1...3)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .focused($quickInputFocused)
+                    .onSubmit(sendQuick)
+
+                Button("发送", action: sendQuick)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(trimmed.isEmpty || target == nil)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+    }
+
+    private func sentBanner(_ sent: (id: String, name: String)) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "paperplane.fill")
+                .font(.caption2)
+                .foregroundStyle(.green)
+            Text("已发送给 \(sent.name)")
+                .font(.caption)
+                .foregroundStyle(.green)
+            Spacer()
+            Button("查看") {
+                onSelectFriend(sent.id)
+            }
+            .buttonStyle(.borderless)
+            .font(.caption.weight(.medium))
+            Button {
+                lastSentTo = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Color.green.opacity(0.07))
+    }
+
+    private func syncQuickTarget() {
+        guard let first = model.activeContacts.first else {
+            quickTargetID = ""
+            quickProject = ""
+            return
+        }
+        if !model.activeContacts.contains(where: { $0.id == quickTargetID }) {
+            quickTargetID = first.id
+        }
+        syncQuickProject()
+    }
+
+    private func syncQuickProject() {
+        let projects = quickTarget?.directory ?? []
+        if !quickProject.isEmpty && !projects.contains(where: { $0.name == quickProject }) {
+            quickProject = projects.first?.name ?? ""
+        }
+    }
+
+    private func sendQuick() {
+        let question = quickText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty, let target = quickTarget else { return }
+        let project = target.directory.contains(where: { $0.name == quickProject }) ? quickProject : ""
+        model.actions.ask(target.id, project, question)
+        quickText = ""
+        lastSentTo = (target.id, target.name)
     }
 
     private var offlineBanner: some View {
@@ -262,26 +429,6 @@ private struct FriendsListView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(Color.red.opacity(0.07))
-    }
-
-    /// Without a shared project nobody can ask me anything; make that obvious and fixable in one click.
-    private var noProjectsBanner: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "folder.badge.plus")
-                .font(.caption)
-                .foregroundStyle(.orange)
-            Text("还没有共享项目，好友无法向你提问")
-                .font(.caption)
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            Button("添加项目") { model.actions.addProject() }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
-                .font(.caption.weight(.medium))
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(Color.orange.opacity(0.10))
     }
 
     private var copiedBanner: some View {
@@ -359,7 +506,13 @@ private struct FriendsListView: View {
                     FriendRowButton(
                         contact: contact,
                         waitingCount: model.waitingCount(contact.id),
-                        onTap: { onSelectFriend(contact.id) }
+                        isQuickTarget: quickTarget?.id == contact.id,
+                        onTap: { onSelectFriend(contact.id) },
+                        onQuickSend: {
+                            quickTargetID = contact.id
+                            syncQuickProject()
+                            quickInputFocused = true
+                        }
                     )
                     if index < active.count - 1 || !requested.isEmpty {
                         Divider()
@@ -468,38 +621,58 @@ private struct FriendsListView: View {
 private struct FriendRowButton: View {
     let contact: Contact
     let waitingCount: Int
+    let isQuickTarget: Bool
     let onTap: () -> Void
+    let onQuickSend: () -> Void
 
     @State private var isHovered = false
 
     var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 8) {
-                OnlineDot(online: UIFormat.isOnline(contact.lastSeenAt))
-                Text(contact.name)
-                    .font(.callout)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if waitingCount > 0 {
-                    Text("\(waitingCount)")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Color.red, in: Capsule())
-                        .fixedSize()
+        HStack(spacing: 4) {
+            Button(action: onTap) {
+                HStack(spacing: 8) {
+                    OnlineDot(online: UIFormat.isOnline(contact.lastSeenAt))
+                    Text(contact.name)
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if waitingCount > 0 {
+                        Text("\(waitingCount)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.red, in: Capsule())
+                            .fixedSize()
+                    }
                 }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onQuickSend) {
+                Image(systemName: isQuickTarget ? "paperplane.fill" : "paperplane")
+                    .font(.caption)
+                    .foregroundStyle(isQuickTarget ? Color.accentColor : Color.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("快捷给 \(contact.name) 发消息")
+
+            Button(action: onTap) {
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.tertiary)
+                    .frame(width: 14, height: 24)
+                    .contentShape(Rectangle())
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(isHovered ? Color.primary.opacity(0.05) : Color.clear)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(isHovered ? Color.primary.opacity(0.05) : Color.clear)
         .onHover { isHovered = $0 }
     }
 }

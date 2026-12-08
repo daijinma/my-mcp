@@ -203,8 +203,13 @@ extension Core {
     /// oldest first. Gives the answering AI the conversation so far.
     public func history(contactID: String, project: String, before requestID: String, limit: Int = 10) throws -> [LocalAPI.HistoryItem] {
         let current = try request(requestID)
-        let earlier = try requests(direction: .incoming, status: .sent).filter {
-            $0.contactID == contactID && $0.project == project && $0.id != requestID && $0.createdAt <= current.createdAt
+        let earlier = try requests(direction: .incoming, status: .sent).filter { r in
+            guard r.contactID == contactID && r.id != requestID && r.createdAt <= current.createdAt else { return false }
+            if !project.isEmpty { return r.project == project }
+            if let folder = current.folderPath, !folder.isEmpty {
+                return r.folderPath == folder || r.project.isEmpty
+            }
+            return r.project.isEmpty
         }.prefix(limit)   // requests() is newest first
         return try earlier.reversed().compactMap { r in
             try outgoingReply(r.id).map { LocalAPI.HistoryItem(question: r.question, answer: $0.body) }

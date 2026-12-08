@@ -41,6 +41,24 @@ public extension InboxModel {
             .filter { $0.contactID == contactID }
             .sorted { $0.createdAt > $1.createdAt }
     }
+
+    /// Unified timeline (both incoming and outgoing) for one friend, oldest first (chat style).
+    func timeline(for contactID: String) -> [Request] {
+        (incoming.filter { $0.contactID == contactID } + outgoing.filter { $0.contactID == contactID })
+            .sorted { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                return lhs.id < rhs.id
+            }
+    }
+
+    /// Count of locally detected AI clients that already have `collab` MCP installed.
+    var mcpInstalledCount: Int {
+        mcpClients.filter { $0.detected && $0.installed }.count
+    }
+
+    var mcpDetectedCount: Int {
+        mcpClients.filter(\.detected).count
+    }
 }
 
 // MARK: - Preview & Demo Fixtures
@@ -58,6 +76,23 @@ public extension InboxModel {
         model.address = "10.0.3.7:7443"
         model.fingerprint = "9f4c2b81e7a04d3e8b1256c0a1d4f920e317a4c8d902b6f1e5a3c7d89012ef34"
         model.launchAtLogin = true
+        model.availableAITools = [
+            LocalAITool(id: "claude", title: "Claude Code", binaryPath: "/Users/liming/.local/bin/claude", command: "claude -p"),
+            LocalAITool(id: "codex", title: "Codex", binaryPath: "/opt/homebrew/bin/codex", command: "codex exec"),
+            LocalAITool(id: "gemini", title: "Gemini CLI", binaryPath: "/opt/homebrew/bin/gemini", command: "gemini -p"),
+        ]
+        model.replyDefaults = ReplyDefaults(
+            toolID: "claude",
+            folderPath: "/Users/liming/workspace/company/billing-service",
+            permission: .askEvery
+        )
+        model.collabBinaryPath = "/Users/liming/.local/bin/collab"
+        model.mcpClients = [
+            MCPClientStatus(id: "claude", title: "Claude Code", configPath: "~/.claude.json", detected: true, installed: true, commandPath: "/Users/liming/.local/bin/collab"),
+            MCPClientStatus(id: "agy", title: "Antigravity (agy)", configPath: "~/.gemini/config/mcp_config.json", detected: true, installed: true, commandPath: "/Users/liming/.local/bin/collab"),
+            MCPClientStatus(id: "codex", title: "Codex", configPath: "~/.codex/config.toml", detected: true, installed: false),
+            MCPClientStatus(id: "gemini", title: "Gemini CLI", configPath: "~/.gemini/settings.json", detected: false, installed: false),
+        ]
 
         model.contacts = [
             // 1 pending friend request
@@ -322,37 +357,113 @@ public extension InboxModel {
         var actions = InboxActions()
 
         actions.decide = { [weak self] requestID, decision in
+            self?.actions.decideWithOptions(requestID, decision, nil, nil)
+        }
+
+        actions.decideWithOptions = { [weak self] requestID, decision, folderPath, aiToolID in
             guard let self, let idx = self.incoming.firstIndex(where: { $0.id == requestID }) else { return }
+            if let folderPath, !folderPath.isEmpty { self.incoming[idx].folderPath = folderPath }
+            if let aiToolID, !aiToolID.isEmpty { self.incoming[idx].aiTool = aiToolID }
             switch decision {
             case .deny:
                 self.incoming[idx].status = .rejected
             case .allowOnce:
                 self.incoming[idx].status = .processing
-            case .allowTemporary, .allowAlways:
-                self.incoming[idx].status = .processing
-            case .allowSession:
+            case .allowTemporary, .allowToday, .allowAlways, .allowSession:
                 self.incoming[idx].status = .processing
                 let req = self.incoming[idx]
-                let alreadyGranted = self.sessions.contains {
-                    $0.contactID == req.contactID && $0.sessionID == req.sessionID && $0.project == req.project && $0.revokedAt == nil
+                let now = Date()
+                let kind: GrantKind = switch decision {
+                case .allowAlways: .always
+                case .allowToday: .today
+                case .allowTemporary: .temporary
+                default: .session
                 }
-                if !alreadyGranted {
-                    let now = Date()
-                    let grant = Grant(
-                        id: "g-\(UUID().uuidString.prefix(8))",
-                        contactID: req.contactID,
-                        sessionID: req.sessionID,
-                        project: req.project,
-                        kind: .session,
-                        createdAt: now,
-                        expiresAt: now.addingTimeInterval(4 * 3600),
-                        idleTimeout: 3600,
-                        lastUsedAt: now
-                    )
-                    self.sessions.insert(grant, at: 0)
-                    self.incoming[idx].grantID = grant.id
+                let expires: Date = switch decision {
+                case .allowAlways: now.addingTimeInterval(100 * 365 * 86_400)
+                case .allowToday: Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: now)) ?? now.addingTimeInterval(86_400)
+                default: now.addingTimeInterval(4 * 3600)
                 }
+                let grant = Grant(
+                    id: "g-\(UUID().uuidString.prefix(8))",
+                    contactID: req.contactID,
+                    sessionID: req.sessionID,
+                    project: req.project,
+                    kind: kind,
+                    createdAt: now,
+                    expiresAt: expires,
+                    idleTimeout: 3600,
+                    lastUsedAt: now,
+                    folderPath: folderPath,
+                    aiTool: aiToolID
+                )
+                self.sessions.insert(grant, at: 0)
+                self.incoming[idx].grantID = grant.id
             }
+        }
+
+        actions.ask = { [weak self] contactID, project, question in
+            guard let self else { return }
+            let now = Date()
+            self.outgoing.insert(
+                Request(
+                    id: "req-out-\(UUID().uuidString.prefix(6))",
+                    direction: .outgoing,
+                    contactID: contactID,
+                    sessionID: "gui-\(contactID)",
+                    project: project,
+                    question: question,
+                    status: .awaitingApproval,
+                    createdAt: now,
+                    expiresAt: now.addingTimeInterval(24 * 3600)
+                ),
+                at: 0
+            )
+        }
+
+        actions.setReplyDefaults = { [weak self] defaults in
+            self?.replyDefaults = defaults
+            self?.autoReplyPreset = defaults.toolID
+        }
+
+        actions.pickFolder = { onPicked in
+            onPicked("/Users/liming/workspace/company/billing-service")
+        }
+
+        actions.retryWithOptions = { [weak self] requestID, folderPath, aiToolID in
+            guard let self, let idx = self.incoming.firstIndex(where: { $0.id == requestID }) else { return }
+            if let folderPath, !folderPath.isEmpty { self.incoming[idx].folderPath = folderPath }
+            if let aiToolID, !aiToolID.isEmpty { self.incoming[idx].aiTool = aiToolID }
+            self.autoReplyErrors[requestID] = nil
+        }
+
+        actions.stopAutoReply = { [weak self] requestID in
+            self?.autoReplyRunning.remove(requestID)
+            self?.autoReplyErrors[requestID] = "已停止，可切换 AI 工具后重试"
+        }
+
+        actions.installMCP = { [weak self] id in
+            guard let self, let idx = self.mcpClients.firstIndex(where: { $0.id == id }) else { return }
+            self.mcpClients[idx].installed = true
+            self.mcpClients[idx].commandPath = self.collabBinaryPath
+        }
+
+        actions.installAllMCP = { [weak self] in
+            guard let self else { return }
+            for idx in self.mcpClients.indices where self.mcpClients[idx].detected {
+                self.mcpClients[idx].installed = true
+                self.mcpClients[idx].commandPath = self.collabBinaryPath
+            }
+        }
+
+        actions.uninstallMCP = { [weak self] id in
+            guard let self, let idx = self.mcpClients.firstIndex(where: { $0.id == id }) else { return }
+            self.mcpClients[idx].installed = false
+            self.mcpClients[idx].commandPath = nil
+        }
+
+        actions.mcpSetupPrompt = { [weak self] in
+            Prompt.mcpSetupPrompt(binaryPath: self?.collabBinaryPath ?? "/usr/local/bin/collab")
         }
 
         actions.prompt = { [weak self] requestID in

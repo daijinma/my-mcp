@@ -91,13 +91,14 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         return true
     }
 
-    /// Same content as the menu bar popover, in a normal window.
-    /// ponytail: also opens on login launch; suppress it there if that gets annoying.
+    /// Spacious resizable two-column desktop window.
     func showMainWindow() {
         if mainWindow == nil {
-            let window = NSWindow(contentViewController: NSHostingController(rootView: MenuBarRoot(model: model)))
-            window.title = "协作信箱"
-            window.styleMask = [.titled, .closable, .miniaturizable]
+            let window = NSWindow(contentViewController: NSHostingController(rootView: MainWindowView(model: model)))
+            window.title = model.myName.isEmpty ? "协作信箱" : "协作信箱 · \(model.myName)"
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.minSize = NSSize(width: 700, height: 480)
+            window.setContentSize(NSSize(width: 800, height: 580))
             window.isReleasedWhenClosed = false
             window.center()
             mainWindow = window
@@ -150,8 +151,41 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         return config
     }
 
-    /// Auto-reply preset per data dir, so test instances keep their own choice.
+    /// Auto-reply preset & reply defaults per data dir, so test instances keep their own choice.
     var autoReplyKey: String { "autoReply:" + (node?.config.dataDir.path ?? "") }
+    var replyDefaultsKey: String { "replyDefaults:" + (node?.config.dataDir.path ?? "") }
+
+    private var isDefaultDataDir: Bool {
+        let defaultPath = ("~/Library/Application Support/CollabInbox" as NSString).expandingTildeInPath
+        let defaultURL = URL(fileURLWithPath: defaultPath, isDirectory: true).standardizedFileURL
+        return node?.config.dataDir.standardizedFileURL == defaultURL
+    }
+
+    private var preferredCollabBinary: String {
+        let bundled = MCPInstaller.defaultCollabBinary()
+        if let link = MCPInstaller.ensureCLISymlink(targetBinary: bundled) {
+            return link
+        }
+        return bundled
+    }
+
+    private func loadReplyDefaults(availableTools: [LocalAITool]) -> ReplyDefaults {
+        if let data = UserDefaults.standard.data(forKey: replyDefaultsKey),
+           let decoded = try? LocalAPI.decoder.decode(ReplyDefaults.self, from: data) {
+            return decoded
+        }
+        if let legacy = UserDefaults.standard.string(forKey: autoReplyKey), !legacy.isEmpty {
+            return ReplyDefaults(toolID: legacy, folderPath: nil, permission: .askEvery)
+        }
+        return ReplyDefaults(toolID: availableTools.first?.id, folderPath: nil, permission: .askEvery)
+    }
+
+    private func saveReplyDefaults(_ defaults: ReplyDefaults) {
+        if let data = try? LocalAPI.encoder.encode(defaults) {
+            UserDefaults.standard.set(data, forKey: replyDefaultsKey)
+        }
+        UserDefaults.standard.set(defaults.toolID, forKey: autoReplyKey)
+    }
 
     private func requireNode() throws -> NodeHost {
         guard let node else { throw AppError.nodeUnavailable }
@@ -179,8 +213,16 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         if await !node.isRunning {
             try await node.start()
         }
-        let preset = UserDefaults.standard.string(forKey: autoReplyKey)
-        await node.setAutoReply(command: preset.flatMap(AutoReplyPreset.init(rawValue:))?.command)
+        let tools = await node.refreshDetectedTools()
+        let defaults = loadReplyDefaults(availableTools: tools)
+        await node.setReplyDefaults(defaults)
+        let binary = preferredCollabBinary
+        model.collabBinaryPath = binary
+        if isDefaultDataDir {
+            model.mcpClients = MCPInstaller.installAllDetected(binaryPath: binary, availableTools: tools)
+        } else {
+            model.mcpClients = MCPInstaller.status(availableTools: tools)
+        }
     }
 
     @discardableResult
@@ -228,7 +270,11 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         model.address = running ? await node.address : ""
         cachedFriendLink = running ? await node.myLink.url : ""
         let auto = await node.autoReply
-        model.autoReplyPreset = UserDefaults.standard.string(forKey: autoReplyKey).flatMap { auto.command == nil ? nil : $0 }
+        let tools = await node.availableTools
+        let defaults = await node.currentReplyDefaults
+        model.availableAITools = tools
+        model.replyDefaults = defaults
+        model.autoReplyPreset = defaults.toolID
         model.autoReplyRunning = auto.running
         model.autoReplyErrors = auto.errors
         model.nearby = await node.nearby.map {
@@ -273,8 +319,10 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
 
         for request in incoming where request.status == .awaitingApproval {
             guard seenRequests.insert(request.id).inserted else { continue }
+            let sender = model.contactName(request.contactID)
+            let title = request.project.isEmpty ? "\(sender) 发来一条提问" : "\(sender) 问 \(request.project)"
             postNotification(
-                id: "approval-\(request.id)", title: "\(model.contactName(request.contactID)) 问 \(request.project)",
+                id: "approval-\(request.id)", title: title,
                 body: String(request.question.prefix(80))
             )
         }
@@ -330,16 +378,30 @@ extension AppController {
                 await node.scheduleAutoReplies()
             }
         }
+        actions.decideWithOptions = { [weak self] id, decision, folderPath, aiToolID in
+            self?.perform("无法处理请求。") { app in
+                let node = try app.requireNode()
+                _ = try await node.core.decide(requestID: id, decision, channel: .gui,
+                                               folderPath: folderPath, aiTool: aiToolID)
+                await node.scheduleAutoReplies()
+            }
+        }
         actions.prompt = { [weak self] id in
             guard let model = self?.model,
-                  let request = model.incoming.first(where: { $0.id == id }),
-                  let project = model.projects.first(where: { $0.name == request.project }) else { return "" }
+                  let request = model.incoming.first(where: { $0.id == id }) else { return "" }
+            let projectPath: String?
+            if let folder = request.folderPath, !folder.isEmpty {
+                projectPath = folder
+            } else {
+                projectPath = model.projects.first(where: { $0.name == request.project })?.path
+            }
+            guard let projectPath else { return "" }
             let history = model.incoming
                 .filter { $0.contactID == request.contactID && $0.project == request.project && $0.status == .sent
                     && $0.id != request.id && $0.createdAt <= request.createdAt }
                 .prefix(10).reversed()
                 .compactMap { r in model.replies[r.id].map { LocalAPI.HistoryItem(question: r.question, answer: $0.body) } }
-            return Prompt.answer(request: request, from: model.contactName(request.contactID), projectPath: project.path,
+            return Prompt.answer(request: request, from: model.contactName(request.contactID), projectPath: projectPath,
                                  history: history)
         }
         actions.replyManually = { [weak self] id, text in
@@ -373,12 +435,79 @@ extension AppController {
         }
         actions.setAutoReply = { [weak self] preset in
             self?.perform("无法设置自动回复。") { app in
-                UserDefaults.standard.set(preset, forKey: app.autoReplyKey)
-                try await app.requireNode().setAutoReply(command: preset.flatMap(AutoReplyPreset.init(rawValue:))?.command)
+                var updated = app.model.replyDefaults
+                updated.toolID = preset
+                app.saveReplyDefaults(updated)
+                try await app.requireNode().setReplyDefaults(updated)
             }
+        }
+        actions.setReplyDefaults = { [weak self] defaults in
+            self?.perform("无法保存默认设置。") { app in
+                app.saveReplyDefaults(defaults)
+                try await app.requireNode().setReplyDefaults(defaults)
+            }
+        }
+        actions.refreshAITools = { [weak self] in
+            self?.perform("无法检测本地 AI 工具。") { app in
+                _ = try await app.requireNode().refreshDetectedTools()
+            }
+        }
+        actions.pickFolder = { [weak self] onPicked in
+            guard let self else { return }
+            if let path = self.chooseFolder(prompt: "选择文件夹") {
+                onPicked(path)
+            }
+        }
+        actions.installMCP = { [weak self] clientID in
+            self?.perform("无法配置 MCP。") { app in
+                let binary = app.preferredCollabBinary
+                app.model.collabBinaryPath = binary
+                app.model.mcpClients = try MCPInstaller.install(
+                    clientID: clientID, binaryPath: binary, availableTools: app.model.availableAITools
+                )
+            }
+        }
+        actions.installAllMCP = { [weak self] in
+            self?.perform("无法自动接入 MCP。") { app in
+                let binary = app.preferredCollabBinary
+                app.model.collabBinaryPath = binary
+                app.model.mcpClients = MCPInstaller.installAllDetected(
+                    binaryPath: binary, availableTools: app.model.availableAITools
+                )
+            }
+        }
+        actions.uninstallMCP = { [weak self] clientID in
+            self?.perform("无法移除 MCP 配置。") { app in
+                app.model.mcpClients = try MCPInstaller.uninstall(
+                    clientID: clientID, availableTools: app.model.availableAITools
+                )
+            }
+        }
+        actions.refreshMCPStatus = { [weak self] in
+            guard let self else { return }
+            self.model.collabBinaryPath = self.preferredCollabBinary
+            self.model.mcpClients = MCPInstaller.status(availableTools: self.model.availableAITools)
+        }
+        actions.mcpSetupPrompt = { [weak self] in
+            guard let self else { return "" }
+            let dataDir = self.isDefaultDataDir ? nil : self.node?.config.dataDir.path
+            return Prompt.mcpSetupPrompt(binaryPath: self.preferredCollabBinary, dataDir: dataDir)
+        }
+        actions.openMainWindow = { [weak self] in
+            self?.showMainWindow()
         }
         actions.retryAutoReply = { [weak self] id in
             self?.perform("无法重试自动回复。") { app in try await app.requireNode().retryAutoReply(id) }
+        }
+        actions.retryWithOptions = { [weak self] id, folderPath, aiToolID in
+            self?.perform("无法切换并重试自动回复。") { app in
+                try await app.requireNode().retryAutoReply(id, folderPath: folderPath, aiTool: aiToolID)
+            }
+        }
+        actions.stopAutoReply = { [weak self] id in
+            self?.perform("无法停止自动回复。") { app in
+                try await app.requireNode().stopAutoReply(id)
+            }
         }
         actions.acceptFriend = { [weak self] id in
             self?.perform("无法接受好友请求。") { app in
@@ -426,9 +555,8 @@ extension AppController {
         model.actions = actions
     }
 
-    private func addProject() async throws {
-        guard !isChoosingProject else { return }
-        let core = try requireNode().core
+    private func chooseFolder(prompt: String) -> String? {
+        guard !isChoosingProject else { return nil }
         isChoosingProject = true
         defer { isChoosingProject = false }
 
@@ -436,9 +564,16 @@ extension AppController {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "添加项目"
+        panel.prompt = prompt
         NSApp.activate()
-        guard panel.runModal() == .OK, let folder = panel.url, !isQuitting else { return }
+        guard panel.runModal() == .OK, let folder = panel.url, !isQuitting else { return nil }
+        return folder.path
+    }
+
+    private func addProject() async throws {
+        let core = try requireNode().core
+        guard let folderPath = chooseFolder(prompt: "添加项目") else { return }
+        let folder = URL(fileURLWithPath: folderPath, isDirectory: true)
 
         let base = folder.lastPathComponent
         let names = Set(try await core.projects().map(\.name))

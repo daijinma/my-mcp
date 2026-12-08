@@ -300,3 +300,148 @@ private final class ChangeFlag: @unchecked Sendable {
         _ = second
     }
 }
+
+@Test func quickSendWithoutSharedProjectsAndSettingsDefaults() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, _ in
+        // Alice unshares all projects — Bob should STILL be able to ask with project == "".
+        let existing = try #require(try await pair.a.core.projects().first)
+        var unshared = existing
+        unshared.exposed = false
+        try await pair.a.core.upsertProject(unshared)
+
+        let customDir = pair.dir.appendingPathComponent("chosen-folder")
+        try FileManager.default.createDirectory(at: customDir, withIntermediateDirectories: true)
+
+        // Inject a detected local AI tool that echoes the basename of its current working directory.
+        let echoTool = LocalAITool(
+            id: "fake-cli",
+            title: "Fake CLI",
+            binaryPath: "/bin/sh",
+            command: #"cat >/dev/null; printf '<answer>\nDIR=%s\n</answer>\n<sources>\n</sources>\n' "$(basename "$(pwd)")""#
+        )
+        await pair.a.setDetectedTools([echoTool])
+
+        // 1. Bob sends a message without any shared project; Alice receives it awaiting approval.
+        let out1 = try await pair.b.ask(contactID: alice, sessionID: "gui", project: "", question: "Where am I?")
+        #expect(out1.status == .awaitingApproval || out1.status == .queued)
+        try await until { try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).count == 1 }
+        let in1 = try #require(try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).first)
+
+        // 2. Alice approves with 今天允许 + chosen folder + fake-cli tool.
+        let decided1 = try await pair.a.core.decide(requestID: in1.id, .allowToday, channel: .gui,
+                                                    folderPath: customDir.path, aiTool: "fake-cli")
+        #expect(decided1.status == .processing)
+        await pair.a.scheduleAutoReplies()
+        try await until {
+            let st = try await pair.a.core.request(in1.id).status
+            return st != .processing
+        }
+        #expect(await pair.a.autoReply.errors == [:])
+        #expect(try await pair.a.core.request(in1.id).status == .sent)
+        try await until { try await pair.b.core.request(out1.id).status == .sent }
+        let reply1 = try #require(try await pair.b.core.outgoingReply(out1.id))
+        #expect(reply1.body.contains("chosen-folder"))
+
+        // 3. Bob sends a follow-up — matches Alice's .today grant and auto-replies with zero clicks!
+        let out2 = try await pair.b.ask(contactID: alice, sessionID: "gui-2", project: "", question: "Still there?")
+        try await until { try await pair.b.core.request(out2.id).status == .sent }
+
+        // 4. Revoke the per-friend grant, then enable Settings default = 全AI自动 + folder + tool.
+        let grantID = try #require(try await pair.a.core.activeGrants().first?.id)
+        _ = try await pair.a.core.revokeGrant(grantID)
+        await pair.a.setReplyDefaults(ReplyDefaults(toolID: "fake-cli", folderPath: customDir.path, permission: .autoAI))
+
+        let out3 = try await pair.b.ask(contactID: alice, sessionID: "gui-3", project: "", question: "Auto default?")
+        try await until { try await pair.b.core.request(out3.id).status == .sent }
+
+        // 5. Switch Settings default back to 每次询问 -> next message waits for approval.
+        await pair.a.setReplyDefaults(ReplyDefaults(toolID: "fake-cli", folderPath: customDir.path, permission: .askEvery))
+        _ = try await pair.b.ask(contactID: alice, sessionID: "gui-4", project: "", question: "Ask me?")
+        try await until { try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).count == 1 }
+
+        // 6. Bob's local API `/outgoing` returns all outgoing Q&As with received replies for MCP handoff.
+        let outgoing = try await local(pair.b, "/outgoing", [LocalAPI.RequestInfo].self)
+        #expect(outgoing.count >= 4)
+        #expect(outgoing.contains { $0.id == out1.id && $0.status == .sent && ($0.answer?.contains("chosen-folder") ?? false) })
+    }
+}
+
+@Test func mcpInstallerSafelyMergesJSONAndTOML() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent("mcp-test-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: home) }
+
+    // Create fake collab binary
+    let fakeBin = home.appendingPathComponent("collab-bin")
+    try Data("#!/bin/sh\n".utf8).write(to: fakeBin)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+
+    // Pre-populate Claude JSON (with existing server), Antigravity JSON, and Codex TOML (with other sections).
+    try Data(#"{"numStartups":5,"mcpServers":{"other":{"command":"foo"}}}"#.utf8)
+        .write(to: home.appendingPathComponent(".claude.json"))
+    try FileManager.default.createDirectory(at: home.appendingPathComponent(".gemini/config"), withIntermediateDirectories: true)
+    try Data(#"{"mcpServers":{"memory":{"command":"mem"}}}"#.utf8)
+        .write(to: home.appendingPathComponent(".gemini/config/mcp_config.json"))
+    try FileManager.default.createDirectory(at: home.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+    try Data("model = \"gpt\"\n\n[mcp_servers.memory]\ncommand = \"mem\"\n".utf8)
+        .write(to: home.appendingPathComponent(".codex/config.toml"))
+
+    let before = MCPInstaller.status(home: home)
+    #expect(before.first(where: { $0.id == "claude" })?.detected == true)
+    #expect(before.first(where: { $0.id == "claude" })?.installed == false)
+    #expect(before.first(where: { $0.id == "codex" })?.detected == true)
+    #expect(before.first(where: { $0.id == "agy" })?.detected == true)
+    #expect(before.first(where: { $0.id == "gemini" })?.detected == false)
+
+    let after = MCPInstaller.installAllDetected(binaryPath: fakeBin.path, home: home)
+    #expect(after.first(where: { $0.id == "claude" })?.installed == true)
+    #expect(after.first(where: { $0.id == "agy" })?.installed == true)
+    #expect(after.first(where: { $0.id == "codex" })?.installed == true)
+    #expect(after.first(where: { $0.id == "gemini" })?.installed == false)
+
+    // Existing keys/sections are preserved untouched.
+    let claudeJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: home.appendingPathComponent(".claude.json"))) as! [String: Any]
+    #expect(claudeJSON["numStartups"] as? Int == 5)
+    let claudeServers = claudeJSON["mcpServers"] as! [String: Any]
+    #expect(claudeServers["other"] != nil && claudeServers["collab"] != nil)
+
+    let codexTOML = try String(contentsOf: home.appendingPathComponent(".codex/config.toml"), encoding: .utf8)
+    #expect(codexTOML.contains("[mcp_servers.memory]") && codexTOML.contains("[mcp_servers.collab]"))
+
+    // Uninstall removes only collab.
+    let removed = try MCPInstaller.uninstall(clientID: "codex", home: home)
+    #expect(removed.first(where: { $0.id == "codex" })?.installed == false)
+    let codexAfter = try String(contentsOf: home.appendingPathComponent(".codex/config.toml"), encoding: .utf8)
+    #expect(codexAfter.contains("[mcp_servers.memory]") && !codexAfter.contains("[mcp_servers.collab]"))
+
+    // Symlink creation works safely.
+    let link = MCPInstaller.ensureCLISymlink(targetBinary: fakeBin.path, home: home)
+    #expect(link == home.appendingPathComponent(".local/bin/collab").path)
+}
+
+@Test func reassignAndRetryRecoverFailedProcessingRequest() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, _ in
+        let broken = LocalAITool(id: "broken-cli", title: "Broken", binaryPath: "/bin/sh",
+                                 command: "cat >/dev/null; echo 'Not logged in'; exit 1")
+        let working = LocalAITool(id: "good-cli", title: "Good", binaryPath: "/bin/sh",
+                                  command: #"cat >/dev/null; printf '<answer>\nRecovered!\n</answer>\n<sources>\n</sources>\n'"#)
+        await pair.a.setDetectedTools([broken, working])
+
+        let out = try await pair.b.ask(contactID: alice, sessionID: "s1", project: "main", question: "Test recovery")
+        try await until { try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).count == 1 }
+        let incoming = try #require(try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).first)
+        _ = try await pair.a.core.decide(requestID: incoming.id, .allowAlways, channel: .gui,
+                                         folderPath: pair.dir.path, aiTool: "broken-cli")
+        await pair.a.scheduleAutoReplies()
+        try await until { await pair.a.autoReply.errors[incoming.id] != nil }
+        #expect(await pair.a.autoReply.errors[incoming.id]?.contains("Not logged in") == true)
+
+        // Owner switches the failing request to good-cli and retries -> recovers and updates the grant too!
+        try await pair.a.retryAutoReply(incoming.id, folderPath: pair.dir.path, aiTool: "good-cli")
+        try await until { try await pair.b.core.request(out.id).status == .sent }
+        #expect(try await pair.b.core.outgoingReply(out.id)?.body == "Recovered!")
+        #expect(try await pair.a.core.activeGrants().first?.aiTool == "good-cli")
+    }
+}

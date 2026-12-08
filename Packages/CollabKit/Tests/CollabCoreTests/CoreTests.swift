@@ -403,3 +403,61 @@ func sessionHoldsUnsafeDrafts(_ item: (String, [DraftFlag])) async throws {
     #expect(history == [LocalAPI.HistoryItem(question: "How?", answer: "Use JWT.")])
     #expect(Prompt.autoAnswer(request: second, from: "Peer", projectPath: "/repo", history: history).contains("A: Use JWT."))
 }
+
+@Test func generalQuestionWithoutProjectAndTodayGrantWithFolderAndTool() async throws {
+    let f = try await Fixture()
+    // Even with no exposed projects, a general question (project == "") is accepted for approval.
+    var hidden = f.project
+    hidden.exposed = false
+    try await f.core.upsertProject(hidden)
+
+    let q1 = try await f.core.receive(contactID: f.peer.id, sessionID: "s1", project: "", question: "What is in this repo?")
+    #expect(q1.status == .awaitingApproval)
+
+    let decided = try await f.core.decide(
+        requestID: q1.id, .allowToday, channel: .gui,
+        folderPath: "/custom/workspace", aiTool: "codex"
+    )
+    #expect(decided.status == .processing)
+    #expect(decided.folderPath == "/custom/workspace")
+    #expect(decided.aiTool == "codex")
+
+    // Clean draft auto-sends using the owner-assigned folderPath, while unsafe paths are still held.
+    let sent = try await f.core.deliverDraft(
+        requestID: decided.id, body: "Clean answer",
+        sources: [.init(path: "README.md", startLine: 1, endLine: 5)],
+        author: .executor, flags: []
+    )
+    #expect(sent.status == .sent)
+
+    // Another message on the same day auto-matches the .today grant and inherits folderPath + aiTool.
+    let q2 = try await f.core.receive(contactID: f.peer.id, sessionID: "s2", project: "", question: "Follow-up?")
+    #expect(q2.status == .processing)
+    #expect(q2.folderPath == "/custom/workspace")
+    #expect(q2.aiTool == "codex")
+
+    // Path traversal / secret files are still held even on an ad-hoc assigned folderPath.
+    let held = try await f.core.deliverDraft(
+        requestID: q2.id, body: "Leaked",
+        sources: [.init(path: ".env", startLine: 1, endLine: 1)],
+        author: .executor, flags: []
+    )
+    #expect(held.status == .held)
+
+    // After midnight (24h later), the .today grant expires and future messages ask again.
+    f.clock.advance(24 * 3600 + 1)
+    let q3 = try await f.core.receive(contactID: f.peer.id, sessionID: "s3", project: "", question: "Tomorrow?")
+    #expect(q3.status == .awaitingApproval)
+}
+
+@Test func disablingSafetyHoldSendsDirectly() async throws {
+    let f = try await Fixture()
+    await f.core.setSafetyHoldEnabled(false)
+    let req = try await f.start(.allowAlways)
+    let sent = try await f.core.deliverDraft(
+        requestID: req.id, body: "Updated commits",
+        sources: [.init(path: ".git/logs/HEAD", startLine: 1, endLine: 5)],
+        author: .executor, flags: [.secret(pattern: "high-entropy")]
+    )
+    #expect(sent.status == .sent)
+}

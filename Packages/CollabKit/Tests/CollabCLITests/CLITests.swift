@@ -15,6 +15,7 @@ import Testing
         #expect(try Arguments(["get", "r1", "--wait", "0"]).command == .get("r1", wait: 0))
         #expect(try Arguments(["cancel", "r1"]).command == .cancel("r1"))
         #expect(try Arguments(["incoming", "--json"]).command == .incoming)
+        #expect(try Arguments(["outgoing", "--json"]).command == .outgoing)
         #expect(try Arguments(["reply", "r1", "--answer", "yes", "--source", "a:1", "--source", "b:2-3"]).command
             == .reply("r1", answer: .literal("yes"), sources: ["a:1", "b:2-3"]))
         #expect(try Arguments(["reply", "r1", "--answer", "-"]).command == .reply("r1", answer: .stdin, sources: []))
@@ -148,7 +149,7 @@ import Testing
     @Test func toolSchemas() {
         let required: [String: [Value]] = [
             "list_contacts": [], "ask": ["contact", "project", "question"], "get_reply": ["request_id"],
-            "cancel": ["request_id"], "list_incoming": [], "reply": ["request_id", "answer", "sources"]
+            "cancel": ["request_id"], "list_outgoing": [], "list_incoming": [], "reply": ["request_id", "answer", "sources"]
         ]
         #expect(CollabMCP.tools.count == required.count)
         for tool in CollabMCP.tools {
@@ -161,6 +162,8 @@ import Testing
             switch request.url?.relativePath {
             case "/contacts", "/incoming":
                 return "[]"
+            case "/outgoing":
+                return "[\(Self.requestJSON)]"
             case "/ask":
                 let body = try LocalAPI.decoder.decode(LocalAPI.AskBody.self, from: #require(request.httpBody))
                 #expect(body.sessionId == "mcp-test")
@@ -189,6 +192,10 @@ import Testing
             ("ask", ["contact": "Sam", "project": "demo", "question": "Why?"], ["request_id": "r1", "status": "sent"]),
             ("get_reply", ["request_id": "r1"], ["status": "sent", "answer": "yes", "sources": ["a.swift:1-2"]]),
             ("cancel", ["request_id": "r1"], ["status": "sent"]),
+            ("list_outgoing", ["contact": "Sam", "limit": 5], [[
+                "id": "r1", "status": "sent", "contact": "Sam", "project": "demo",
+                "question": "Why?", "answer": "yes", "sources": ["a.swift:1-2"]
+            ]]),
             ("list_incoming", [:], []),
             ("reply", ["request_id": "r1", "answer": "yes", "sources": ["a.swift:1-2"]], ["status": "held"])
         ]

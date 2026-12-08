@@ -30,7 +30,7 @@ public enum StateMachine {
         switch (status, event) {
         case (.received, .grantMatched), (.awaitingApproval, .decided(.allowOnce)),
              (.awaitingApproval, .decided(.allowSession)), (.awaitingApproval, .decided(.allowTemporary)),
-             (.awaitingApproval, .decided(.allowAlways)):
+             (.awaitingApproval, .decided(.allowToday)), (.awaitingApproval, .decided(.allowAlways)):
             return .processing
         case (.received, .needsApproval):
             return .awaitingApproval

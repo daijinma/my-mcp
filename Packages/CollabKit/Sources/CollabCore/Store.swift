@@ -117,6 +117,14 @@ public final class Store: Sendable {
                 CREATE UNIQUE INDEX contacts_token ON contacts(inbound_token_hash);
                 """)
         }
+        migrator.registerMigration("collab-v1.2") { db in
+            try db.execute(sql: """
+                ALTER TABLE requests ADD COLUMN folder_path TEXT;
+                ALTER TABLE requests ADD COLUMN ai_tool TEXT;
+                ALTER TABLE grants ADD COLUMN folder_path TEXT;
+                ALTER TABLE grants ADD COLUMN ai_tool TEXT;
+                """)
+        }
         try migrator.migrate(db)
     }
 }
@@ -138,6 +146,7 @@ extension CollabRecord {
         "excludes": "excludes_json", "contactID": "contact_id", "sessionID": "session_id",
         "grantID": "grant_id", "createdAt": "created_at", "expiresAt": "expires_at",
         "clientRequestID": "client_request_id", "remoteID": "remote_id",
+        "folderPath": "folder_path", "aiTool": "ai_tool",
         "requestID": "request_id", "sources": "sources_json", "flags": "flags_json",
         "sentAt": "sent_at", "fetchedAt": "fetched_at", "idleTimeout": "idle_timeout_s",
         "lastUsedAt": "last_used_at", "revokedAt": "revoked_at", "contentSHA256": "content_sha256",

@@ -32,6 +32,7 @@ enum Command: Equatable {
     case get(String, wait: Int?)
     case cancel(String)
     case incoming
+    case outgoing
     case reply(String, answer: AnswerInput, sources: [String])
     case mcp
 }
@@ -39,7 +40,7 @@ enum Command: Equatable {
 struct Arguments {
     static let usage = """
         Usage: collab [--data-dir DIR] COMMAND
-          status | contacts | incoming
+          status | contacts | incoming | outgoing
           ask <contact> <project> "<question>" [--session ID] [--wait SEC]
           get <request-id> [--wait SEC]
           cancel <request-id>
@@ -121,6 +122,9 @@ struct Arguments {
             allowed = []
         case ("incoming", 0):
             command = .incoming
+            allowed = []
+        case ("outgoing", 0):
+            command = .outgoing
             allowed = []
         case ("reply", 1):
             let answer: AnswerInput

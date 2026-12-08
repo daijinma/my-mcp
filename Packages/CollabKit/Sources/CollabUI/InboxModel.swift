@@ -14,6 +14,8 @@ public struct NearbyPeer: Identifiable, Equatable, Hashable, Sendable {
 public struct InboxActions {
     /// Deny / allow once / allow this session. For allowOnce and allowSession the UI also copies `prompt(requestID)`.
     public var decide: (_ requestID: String, _ decision: Decision) -> Void = { _, _ in }
+    /// Approve/deny an incoming request with explicit local folder path and local AI tool choice ("manual" = copy prompt only).
+    public var decideWithOptions: (_ requestID: String, _ decision: Decision, _ folderPath: String?, _ aiToolID: String?) -> Void = { _, _, _, _ in }
     /// Prompt text for an allowed (processing) incoming request; empty if unknown.
     public var prompt: (_ requestID: String) -> String = { _ in "" }
     /// Owner types the answer instead of using an AI tool.
@@ -22,11 +24,29 @@ public struct InboxActions {
     public var approveSend: (_ requestID: String, _ sha256: String) -> Void = { _, _ in }
     public var rejectDraft: (_ requestID: String) -> Void = { _ in }
     public var revokeGrant: (_ grantID: String) -> Void = { _ in }
-    /// Ask a friend about one of their shared projects (GUI thread = one session per friend).
+    /// Ask a friend about one of their shared projects (or empty string for a general question).
     public var ask: (_ contactID: String, _ project: String, _ question: String) -> Void = { _, _, _ in }
     /// "claude" / "codex" / nil (off): local AI CLI that answers allowed requests by itself.
     public var setAutoReply: (_ preset: String?) -> Void = { _ in }
     public var retryAutoReply: (_ requestID: String) -> Void = { _ in }
+    /// Reassign local AI tool and/or folder on a processing request (stopping any stuck run) and retry.
+    public var retryWithOptions: (_ requestID: String, _ folderPath: String?, _ aiToolID: String?) -> Void = { _, _, _ in }
+    /// Immediately terminate a hung/running auto-reply process.
+    public var stopAutoReply: (_ requestID: String) -> Void = { _ in }
+    /// Persist and apply default incoming-message handling (AI tool, folder, permission).
+    public var setReplyDefaults: (_ defaults: ReplyDefaults) -> Void = { _ in }
+    /// Re-scan locally installed AI CLI tools.
+    public var refreshAITools: () -> Void = {}
+    /// Open NSOpenPanel to choose a local folder and return its path.
+    public var pickFolder: (_ onPicked: @escaping @MainActor (String) -> Void) -> Void = { _ in }
+    /// MCP setup actions.
+    public var installMCP: (_ clientID: String) -> Void = { _ in }
+    public var installAllMCP: () -> Void = {}
+    public var uninstallMCP: (_ clientID: String) -> Void = { _ in }
+    public var refreshMCPStatus: () -> Void = {}
+    public var mcpSetupPrompt: () -> String = { "" }
+    /// Bring the main spacious window to front (used from menu bar popover).
+    public var openMainWindow: () -> Void = {}
 
     public var acceptFriend: (_ contactID: String) -> Void = { _ in }
     public var rejectFriend: (_ contactID: String) -> Void = { _ in }      // also cancels my own `requested` entry
@@ -68,6 +88,10 @@ public final class InboxModel {
     public var autoReplyPreset: String?             // nil = off
     public var autoReplyRunning: Set<String> = []
     public var autoReplyErrors: [String: String] = [:]
+    public var availableAITools: [LocalAITool] = []
+    public var replyDefaults = ReplyDefaults()
+    public var mcpClients: [MCPClientStatus] = []
+    public var collabBinaryPath = ""
     public var actions = InboxActions()
 
     public init() {}
@@ -76,5 +100,16 @@ public final class InboxModel {
     /// Incoming requests waiting for me (awaitingApproval + held) for one contact.
     public func waitingCount(_ contactID: String) -> Int {
         incoming.filter { $0.contactID == contactID && ($0.status == .awaitingApproval || $0.status == .held) }.count
+    }
+
+    public func aiToolTitle(_ id: String?) -> String {
+        guard let id, !id.isEmpty, id != "manual" else { return "手动回复" }
+        return availableAITools.first(where: { $0.id == id })?.title ?? id
+    }
+
+    public func folderDisplayName(_ path: String?) -> String {
+        guard let path, !path.isEmpty else { return "未选择文件夹" }
+        if let project = projects.first(where: { $0.path == path }) { return project.name }
+        return URL(fileURLWithPath: path).lastPathComponent
     }
 }

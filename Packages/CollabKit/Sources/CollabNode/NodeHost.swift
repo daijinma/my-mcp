@@ -125,6 +125,11 @@ public actor NodeHost {
     var autoReplyRunning: Set<String> = []
     var autoReplyErrors: [String: String] = [:]
     var autoReplyTask: Task<Void, Never>?
+    var autoReplyCancel: [String: @Sendable () -> Void] = [:]
+    var autoReplyStopped: Set<String> = []
+    var autoReplyRestart: Set<String> = []
+    var detectedTools: [LocalAITool] = []
+    var replyDefaults = ReplyDefaults()
     public private(set) var boundPeerPort: Int?
     public private(set) var isRunning = false
 
@@ -280,14 +285,16 @@ public actor NodeHost {
     }
 
     public func ask(contactID: String, sessionID: String, project: String, question: String) async throws -> Request {
-        // Refuse up front instead of creating a request that fails later: the friend must share this project.
-        // A miss re-fetches the friend's directory once, since it is refreshed only every 5 min.
-        var peer = try await contact(contactID)
-        if isRunning, !peer.directory.contains(where: { $0.name == project }) {
-            try? await refresh(peer, force: true)
-            peer = try await contact(contactID)
+        // When a specific project is requested, verify up front that the friend shares it.
+        // An empty project ("") is allowed as a general message: the receiver picks the folder when replying.
+        if !project.isEmpty {
+            var peer = try await contact(contactID)
+            if isRunning, !peer.directory.contains(where: { $0.name == project }) {
+                try? await refresh(peer, force: true)
+                peer = try await contact(contactID)
+            }
+            guard peer.directory.contains(where: { $0.name == project }) else { throw CollabError.outOfScope }
         }
-        guard peer.directory.contains(where: { $0.name == project }) else { throw CollabError.outOfScope }
         let request = try await core.createOutgoing(contactID: contactID, sessionID: sessionID, project: project, question: question)
         if isRunning { try? await sync(request.id) }
         return try await core.request(request.id)

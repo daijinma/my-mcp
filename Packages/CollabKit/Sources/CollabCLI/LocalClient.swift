@@ -70,6 +70,10 @@ struct LocalClient: Sendable {
         try await send("/incoming")
     }
 
+    func outgoing() async throws -> LocalResponse<[LocalAPI.RequestInfo]> {
+        try await send("/outgoing")
+    }
+
     func reply(_ id: String, _ body: LocalAPI.ReplyBody) async throws -> LocalResponse<LocalAPI.RequestInfo> {
         try await send("/incoming/\(Self.pathSegment(id))/reply", method: "POST", body: LocalAPI.encoder.encode(body))
     }
