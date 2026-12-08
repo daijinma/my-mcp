@@ -21,6 +21,30 @@ public enum RequestEvent: Equatable, Sendable {
 public enum StateMachine {
     /// Pure transition function. Throws `CollabError.invalidTransition(from:event:)` for anything not in §11.
     public static func apply(_ event: RequestEvent, to status: RequestStatus) throws -> RequestStatus {
-        fatalError("TODO(phase1)")
+        switch (status, event) {
+        case (.received, .grantMatched), (.awaitingApproval, .decided(.allowOnce)),
+             (.awaitingApproval, .decided(.allowSession)):
+            return .processing
+        case (.received, .needsApproval):
+            return .awaitingApproval
+        case (.awaitingApproval, .decided(.deny)), (.draftReady, .reject), (.held, .reject):
+            return .rejected
+        case (.processing, .draftForReview):
+            return .draftReady
+        case (.processing, .hold):
+            return .held
+        case (.processing, .autoSent), (.draftReady, .approveSend), (.held, .approveSend):
+            return .sent
+        case (.processing, .executorFailed):
+            return .failed
+        case (.awaitingApproval, .timeout), (.draftReady, .timeout), (.held, .timeout):
+            return .expired
+        case (_, .cancel) where !status.isTerminal:
+            return .cancelled
+        case (_, .revoke) where !status.isTerminal:
+            return .revoked
+        default:
+            throw CollabError.invalidTransition(from: status, event: event.name)
+        }
     }
 }

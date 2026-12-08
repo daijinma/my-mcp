@@ -6,13 +6,26 @@ public enum Policy {
     /// A grant matches when it is not revoked, now < expiresAt, now - lastUsedAt < idleTimeout,
     /// and contact + session + project all match. `once` grants match only their own requestID.
     public static func evaluate(_ request: Request, grants: [Grant], now: Date) -> PolicyResult {
-        fatalError("TODO(phase1)")
+        guard let grant = grants.first(where: {
+            isActive($0, at: now) && $0.contactID == request.contactID &&
+                $0.sessionID == request.sessionID && $0.project == request.project &&
+                ($0.kind == .session || $0.requestID == request.id)
+        }) else { return .ask }
+        return .autoProcess(grantID: grant.id)
+    }
+
+    static func isActive(_ grant: Grant, at now: Date) -> Bool {
+        grant.revokedAt == nil && now < grant.expiresAt &&
+            now.timeIntervalSince(grant.lastUsedAt) < grant.idleTimeout
     }
 
     /// True only for a session grant whose draft has no flags and whose sources all sit inside the project
     /// (relative paths, no `..` escape, not matched by default or project excludes).
     public static func canAutoSend(_ draft: Draft, grant: Grant, project: Project) -> Bool {
-        fatalError("TODO(phase1)")
+        grant.kind == .session && draft.flags.isEmpty && draft.sources.allSatisfy {
+            guard let components = normalizedComponents($0.path) else { return false }
+            return !matchesExcludes(components, project: project)
+        }
     }
 
     /// docs/design.md §9 default excludes.
@@ -20,6 +33,32 @@ public enum Policy {
 
     /// Glob match of a project-relative path against default + project excludes.
     public static func isExcluded(_ relativePath: String, project: Project) -> Bool {
-        fatalError("TODO(phase1)")
+        guard let components = normalizedComponents(relativePath) else { return false }
+        return matchesExcludes(components, project: project)
+    }
+
+    private static func normalizedComponents(_ path: String) -> [Substring]? {
+        guard !path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+        var components: [Substring] = []
+        for component in path.split(separator: "/") {
+            switch component {
+            case ".": continue
+            case "..":
+                guard !components.isEmpty else { return nil }
+                components.removeLast()
+            default: components.append(component)
+            }
+        }
+        return components.isEmpty ? nil : components
+    }
+
+    private static func matchesExcludes(_ components: [Substring], project: Project) -> Bool {
+        (defaultExcludes + project.excludes).contains { pattern in
+            if pattern.hasSuffix("/") {
+                let directory = String(pattern.dropLast())
+                return components.contains { fnmatch(directory, String($0), 0) == 0 }
+            }
+            return components.last.map { fnmatch(pattern, String($0), 0) == 0 } ?? false
+        }
     }
 }

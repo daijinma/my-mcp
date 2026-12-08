@@ -11,74 +11,395 @@ public struct CoreConfig: Sendable {
     public init() {}
 }
 
-/// SQLite persistence (GRDB, with migrations). Internal API is the worker's choice; only Core uses it.
-public final class Store: Sendable {
-    let db: DatabaseQueue
-    /// `path == nil` → in-memory database (tests).
-    public init(path: String?) throws {
-        db = try path.map { try DatabaseQueue(path: $0) } ?? DatabaseQueue()
-        // TODO(phase1): migrations for every table in docs/design.md §10.
-    }
-}
-
-extension Draft {
-    /// SHA-256 hex of the canonical JSON (sorted keys) of `{body, sources}`. Binds send approval.
-    public static func hash(body: String, sources: [SourceRef]) -> String { fatalError("TODO(phase1)") }
-}
-
 /// The single owner of state transitions and policy (docs/design.md §6). GUI, CLI, MCP and peers go through it.
 /// Every mutation appends an AuditEvent. Every status change goes through StateMachine.apply.
 public actor Core {
+    private let store: Store
+    private let config: CoreConfig
+    private let clock: @Sendable () -> Date
+
     public init(store: Store, config: CoreConfig = .init(), clock: @escaping @Sendable () -> Date = { Date() }) {
-        fatalError("TODO(phase1)")
+        self.store = store
+        self.config = config
+        self.clock = clock
     }
 
     // MARK: Setup (owner)
-    public func upsertContact(_ contact: Contact) throws { fatalError("TODO(phase1)") }
-    public func upsertProject(_ project: Project) throws { fatalError("TODO(phase1)") }
-    public func contacts() throws -> [Contact] { fatalError("TODO(phase1)") }
-    public func projects() throws -> [Project] { fatalError("TODO(phase1)") }
+
+    public func upsertContact(_ contact: Contact) throws {
+        let now = clock()
+        try store.db.write { db in
+            _ = try contact.upsertAndFetch(db, onConflict: ["id"])
+            try audit(db, at: now, actor: "owner", kind: "contactUpserted", detail: ["contactID": contact.id])
+        }
+    }
+
+    public func upsertProject(_ project: Project) throws {
+        let now = clock()
+        try store.db.write { db in
+            _ = try project.upsertAndFetch(db, onConflict: ["id"])
+            try audit(db, at: now, actor: "owner", kind: "projectUpserted", detail: ["projectID": project.id])
+        }
+    }
+
+    public func contacts() throws -> [Contact] {
+        try store.db.read { try Contact.order(Column("name"), Column("id")).fetchAll($0) }
+    }
+
+    public func projects() throws -> [Project] {
+        try store.db.read { try Project.order(Column("name")).fetchAll($0) }
+    }
 
     // MARK: Peer-facing (incoming)
+
     /// Validates: contact active (notPaired), project exists and exposed (outOfScope), question size (payloadTooLarge),
     /// open non-terminal requests per contact (rateLimited). Then Policy.evaluate → processing (grant touched) or
     /// awaitingApproval. A session over its hourly rate limit gets awaitingApproval instead of auto.
-    public func receive(contactID: String, sessionID: String, project: String, question: String) throws -> Request { fatalError("TODO(phase1)") }
+    public func receive(contactID: String, sessionID: String, project: String, question: String) throws -> Request {
+        let now = clock()
+        return try store.db.write { db in
+            guard try Contact.fetchOne(db, key: contactID)?.status == .active else { throw CollabError.notPaired }
+            guard try Project.filter(Column("name") == project).fetchOne(db)?.exposed == true else {
+                throw CollabError.outOfScope
+            }
+            guard question.utf8.count <= config.maxQuestionBytes else { throw CollabError.payloadTooLarge }
+            let open = try Request.filter(Column("contact_id") == contactID)
+                .filter(Self.nonTerminal).fetchCount(db)
+            guard open < config.maxOpenRequestsPerContact else { throw CollabError.rateLimited }
+
+            var request = Request(id: ulid(at: now), direction: .incoming, contactID: contactID, sessionID: sessionID,
+                                  project: project, question: question, status: .received, createdAt: now,
+                                  expiresAt: now + config.approvalTTL)
+            let grants = try Grant
+                .filter(Column("contact_id") == contactID && Column("session_id") == sessionID &&
+                        Column("project") == project && Column("revoked_at") == nil)
+                .order(Column("created_at").desc, Column("rowid").desc)
+                .fetchAll(db)
+            var event = RequestEvent.needsApproval
+            if case let .autoProcess(grantID) = Policy.evaluate(request, grants: grants, now: now),
+               var grant = grants.first(where: { $0.id == grantID }),
+               try grant.kind == .once ||
+                   grantUses(db, grantID: grantID, since: now - 3_600) < config.sessionRateLimitPerHour {
+                grant.lastUsedAt = now
+                try grant.update(db)
+                request.grantID = grantID
+                event = .grantMatched
+            }
+            let from = request.status
+            try request.apply(event)
+            try request.insert(db)
+            try auditTransition(db, at: now, actor: "peer:\(contactID)", request: request, from: from, event: event)
+            return request
+        }
+    }
+
     /// Requester cancel. Only the request's own contact may cancel (else notFound).
-    public func cancel(requestID: String, by contactID: String) throws -> Request { fatalError("TODO(phase1)") }
+    public func cancel(requestID: String, by contactID: String) throws -> Request {
+        let now = clock()
+        return try store.db.write { db in
+            let request = try requireRequest(db, id: requestID, contactID: contactID)
+            return try transition(db, request: request, event: .cancel, at: now, actor: "peer:\(contactID)")
+        }
+    }
+
     /// Requester ends a session: revokes that contact's grants for the session. Requests keep their status.
-    public func endSession(contactID: String, sessionID: String) throws { fatalError("TODO(phase1)") }
+    public func endSession(contactID: String, sessionID: String) throws {
+        let now = clock()
+        try store.db.write { db in
+            let grants = try Grant
+                .filter(Column("contact_id") == contactID && Column("session_id") == sessionID &&
+                        Column("revoked_at") == nil)
+                .fetchAll(db)
+            for var grant in grants {
+                grant.revokedAt = now
+                try grant.update(db)
+                try audit(db, at: now, actor: "peer:\(contactID)", requestID: grant.requestID,
+                          kind: "sessionEnded", detail: ["sessionID": sessionID, "grantID": grant.id])
+            }
+        }
+    }
+
     /// Status plus reply once sent; marks the reply fetched. Wrong contact → notFound.
-    public func fetch(requestID: String, by contactID: String) throws -> (Request, Reply?) { fatalError("TODO(phase1)") }
+    public func fetch(requestID: String, by contactID: String) throws -> (Request, Reply?) {
+        let now = clock()
+        return try store.db.write { db in
+            let request = try requireRequest(db, id: requestID, contactID: contactID)
+            guard request.status == .sent, var reply = try Reply.fetchOne(db, key: requestID) else {
+                return (request, nil)
+            }
+            if reply.fetchedAt == nil {
+                reply.fetchedAt = now
+                try reply.update(db)
+                try audit(db, at: now, actor: "peer:\(contactID)", requestID: requestID, kind: "replyFetched")
+            }
+            return (request, reply)
+        }
+    }
 
     // MARK: Owner decisions (admin channel only)
+
     /// allowOnce → `once` grant bound to this request; allowSession → `session` grant (idle + cap from config).
     /// Records an Approval(stage: .process).
-    public func decide(requestID: String, _ decision: Decision, channel: ApprovalChannel) throws -> Request { fatalError("TODO(phase1)") }
+    public func decide(requestID: String, _ decision: Decision, channel: ApprovalChannel) throws -> Request {
+        let now = clock()
+        return try store.db.write { db in
+            var request = try requireRequest(db, id: requestID)
+            let from = request.status
+            let event = RequestEvent.decided(decision)
+            try request.apply(event)
+            guard now < request.expiresAt else { throw CollabError.expired }
+            if decision != .deny {
+                let once = decision == .allowOnce
+                let grant = Grant(id: ulid(at: now), contactID: request.contactID, sessionID: request.sessionID,
+                                  project: request.project, kind: once ? .once : .session,
+                                  requestID: once ? requestID : nil, createdAt: now,
+                                  expiresAt: once ? request.expiresAt : now + config.sessionCap,
+                                  idleTimeout: once ? config.approvalTTL : config.sessionIdle, lastUsedAt: now)
+                try grant.insert(db)
+                request.grantID = grant.id
+            }
+            try request.update(db)
+            try Approval(id: ulid(at: now), requestID: requestID, stage: .process, decision: decision.rawValue,
+                         grantID: request.grantID, channel: channel, decidedAt: now).insert(db)
+            try auditTransition(db, at: now, actor: "owner", request: request, from: from, event: event,
+                                detail: ["channel": channel.rawValue])
+            return request
+        }
+    }
+
     /// Owner edit of a draftReady/held request: stores a new draft version, status unchanged.
-    public func saveDraft(requestID: String, body: String, sources: [SourceRef]) throws -> Draft { fatalError("TODO(phase1)") }
+    public func saveDraft(requestID: String, body: String, sources: [SourceRef]) throws -> Draft {
+        let now = clock()
+        return try store.db.write { db in
+            let request = try requireRequest(db, id: requestID)
+            guard request.status == .draftReady || request.status == .held else {
+                throw CollabError.invalidTransition(from: request.status, event: "saveDraft")
+            }
+            guard now < request.expiresAt else { throw CollabError.expired }
+            guard let previous = try findLatestDraft(db, requestID: requestID) else { throw CollabError.notFound }
+            let draft = makeDraft(requestID: requestID, version: previous.version + 1, body: body, sources: sources,
+                                  author: .owner, flags: previous.flags, at: now)
+            try draft.insert(db)
+            try audit(db, at: now, actor: "owner", requestID: requestID, kind: "draftSaved",
+                      detail: ["version": String(draft.version), "sha256": draft.sha256])
+            return draft
+        }
+    }
+
     /// sha256 must equal the latest draft's hash, else staleDraft. Creates Reply(mode: .reviewed) and Approval(stage: .send).
-    public func approveSend(requestID: String, sha256: String, channel: ApprovalChannel) throws -> Request { fatalError("TODO(phase1)") }
-    public func rejectDraft(requestID: String, channel: ApprovalChannel) throws -> Request { fatalError("TODO(phase1)") }
+    public func approveSend(requestID: String, sha256: String, channel: ApprovalChannel) throws -> Request {
+        try reviewDraft(requestID: requestID, event: .approveSend, channel: channel, expectedHash: sha256)
+    }
+
+    public func rejectDraft(requestID: String, channel: ApprovalChannel) throws -> Request {
+        try reviewDraft(requestID: requestID, event: .reject, channel: channel, expectedHash: nil)
+    }
+
     /// Sets revokedAt; every non-terminal request using the grant → revoked. Returns those request IDs
     /// (the caller kills their executor processes).
-    public func revokeGrant(_ grantID: String) throws -> [String] { fatalError("TODO(phase1)") }
+    public func revokeGrant(_ grantID: String) throws -> [String] {
+        let now = clock()
+        return try store.db.write { db in
+            guard var grant = try Grant.fetchOne(db, key: grantID) else { throw CollabError.notFound }
+            if grant.revokedAt == nil {
+                grant.revokedAt = now
+                try grant.update(db)
+                try audit(db, at: now, actor: "owner", requestID: grant.requestID, kind: "grantRevoked",
+                          detail: ["grantID": grantID])
+            }
+            let requests = try Request.filter(Column("grant_id") == grantID).filter(Self.nonTerminal)
+                .order(Column("created_at"), Column("id")).fetchAll(db)
+            return try requests.map {
+                try transition(db, request: $0, event: .revoke, at: now, actor: "owner").id
+            }
+        }
+    }
 
     // MARK: Executor results
+
     /// From processing: stores draft v1, then session grant + Policy.canAutoSend → sent (Reply mode .sessionAuto);
     /// session grant otherwise → held; once grant → draftReady. Resets expiresAt to now + approvalTTL for review states.
-    public func deliverDraft(requestID: String, body: String, sources: [SourceRef], author: DraftAuthor, flags: [DraftFlag]) throws -> Request { fatalError("TODO(phase1)") }
-    public func executorFailed(requestID: String, message: String) throws -> Request { fatalError("TODO(phase1)") }
+    public func deliverDraft(requestID: String, body: String, sources: [SourceRef], author: DraftAuthor,
+                             flags: [DraftFlag]) throws -> Request {
+        let now = clock()
+        return try store.db.write { db in
+            var request = try requireRequest(db, id: requestID)
+            let draft = makeDraft(requestID: requestID, version: 1, body: body, sources: sources,
+                                  author: author, flags: flags, at: now)
+            var event = RequestEvent.draftForReview
+            if let grantID = request.grantID, let grant = try Grant.fetchOne(db, key: grantID), grant.kind == .session {
+                event = .hold
+                if Policy.isActive(grant, at: now),
+                   let project = try Project.filter(Column("name") == request.project).fetchOne(db), project.exposed,
+                   try Contact.fetchOne(db, key: request.contactID)?.status == .active,
+                   Policy.canAutoSend(draft, grant: grant, project: project) {
+                    event = .autoSent
+                }
+            }
+            let from = request.status
+            try request.apply(event)
+            try draft.insert(db)
+            if event == .autoSent {
+                try insertReply(db, draft: draft, mode: .sessionAuto, at: now)
+            } else {
+                request.expiresAt = now + config.approvalTTL
+            }
+            try request.update(db)
+            try auditTransition(db, at: now, actor: author.rawValue, request: request, from: from, event: event,
+                                detail: ["sha256": draft.sha256])
+            return request
+        }
+    }
+
+    public func executorFailed(requestID: String, message: String) throws -> Request {
+        let now = clock()
+        return try store.db.write { db in
+            let request = try requireRequest(db, id: requestID)
+            // Executor diagnostics can contain private output. Audit the failure without storing the message.
+            return try transition(db, request: request, event: .executorFailed, at: now, actor: "executor")
+        }
+    }
 
     // MARK: Housekeeping
+
     /// awaitingApproval / draftReady / held with expiresAt <= now → expired. Returns expired IDs.
-    public func expireDue() throws -> [String] { fatalError("TODO(phase1)") }
+    public func expireDue() throws -> [String] {
+        let now = clock()
+        return try store.db.write { db in
+            let reviewStatuses: [RequestStatus] = [.awaitingApproval, .draftReady, .held]
+            let due = try Request.filter(reviewStatuses.map(\.rawValue).contains(Column("status")))
+                .filter(Column("expires_at") <= now.timeIntervalSinceReferenceDate)
+                .order(Column("expires_at"), Column("id")).fetchAll(db)
+            return try due.map {
+                try transition(db, request: $0, event: .timeout, at: now, actor: "system").id
+            }
+        }
+    }
 
     // MARK: Queries
-    public func request(_ id: String) throws -> Request { fatalError("TODO(phase1)") }
-    public func requests(direction: Direction?, status: RequestStatus?) throws -> [Request] { fatalError("TODO(phase1)") }
-    public func latestDraft(requestID: String) throws -> Draft? { fatalError("TODO(phase1)") }
+
+    public func request(_ id: String) throws -> Request {
+        try store.db.read { try requireRequest($0, id: id) }
+    }
+
+    public func requests(direction: Direction?, status: RequestStatus?) throws -> [Request] {
+        try store.db.read { db in
+            var query = Request.order(Column("created_at").desc, Column("id").desc)
+            if let direction { query = query.filter(Column("direction") == direction.rawValue) }
+            if let status { query = query.filter(Column("status") == status.rawValue) }
+            return try query.fetchAll(db)
+        }
+    }
+
+    public func latestDraft(requestID: String) throws -> Draft? {
+        try store.db.read { try findLatestDraft($0, requestID: requestID) }
+    }
+
     /// Not revoked, not past cap, not idle-expired.
-    public func activeGrants() throws -> [Grant] { fatalError("TODO(phase1)") }
-    public func events(requestID: String?) throws -> [AuditEvent] { fatalError("TODO(phase1)") }
+    public func activeGrants() throws -> [Grant] {
+        let now = clock()
+        return try store.db.read { db in
+            try Grant.filter(Column("revoked_at") == nil)
+                .order(Column("created_at").desc, Column("rowid").desc)
+                .fetchAll(db).filter { Policy.isActive($0, at: now) }
+        }
+    }
+
+    public func events(requestID: String?) throws -> [AuditEvent] {
+        try store.db.read { db in
+            let query = AuditEvent.order(Column("id"))
+            if let requestID { return try query.filter(Column("request_id") == requestID).fetchAll(db) }
+            return try query.fetchAll(db)
+        }
+    }
+
+    // MARK: Transaction helpers
+
+    private static var nonTerminal: SQLExpression {
+        RequestStatus.allCases.filter { !$0.isTerminal }.map(\.rawValue).contains(Column("status"))
+    }
+
+    private func reviewDraft(requestID: String, event: RequestEvent, channel: ApprovalChannel,
+                             expectedHash: String?) throws -> Request {
+        let now = clock()
+        return try store.db.write { db in
+            var request = try requireRequest(db, id: requestID)
+            let from = request.status
+            try request.apply(event)
+            guard now < request.expiresAt else { throw CollabError.expired }
+            guard let draft = try findLatestDraft(db, requestID: requestID) else { throw CollabError.notFound }
+            if let expectedHash {
+                guard expectedHash == draft.sha256 else { throw CollabError.staleDraft }
+                try insertReply(db, draft: draft, mode: .reviewed, at: now)
+            }
+            try Approval(id: ulid(at: now), requestID: requestID, stage: .send,
+                         decision: expectedHash == nil ? "reject" : "approve", grantID: request.grantID,
+                         contentSHA256: draft.sha256, channel: channel, decidedAt: now).insert(db)
+            try request.update(db)
+            try auditTransition(db, at: now, actor: "owner", request: request, from: from, event: event,
+                                detail: ["channel": channel.rawValue, "sha256": draft.sha256])
+            return request
+        }
+    }
+}
+
+private extension Request {
+    mutating func apply(_ event: RequestEvent) throws {
+        status = try StateMachine.apply(event, to: status)
+    }
+}
+
+private func requireRequest(_ db: Database, id: String, contactID: String? = nil) throws -> Request {
+    guard let request = try Request.fetchOne(db, key: id),
+          contactID == nil || request.contactID == contactID else { throw CollabError.notFound }
+    return request
+}
+
+private func findLatestDraft(_ db: Database, requestID: String) throws -> Draft? {
+    try Draft.filter(Column("request_id") == requestID).order(Column("version").desc).fetchOne(db)
+}
+
+private func makeDraft(requestID: String, version: Int, body: String, sources: [SourceRef], author: DraftAuthor,
+                       flags: [DraftFlag], at now: Date) -> Draft {
+    Draft(id: ulid(at: now), requestID: requestID, version: version, body: body, sources: sources,
+          sha256: Draft.hash(body: body, sources: sources), author: author, flags: flags)
+}
+
+private func grantUses(_ db: Database, grantID: String, since: Date) throws -> Int {
+    // An owner-approved request starts using the grant at approval, even if it waited in the inbox.
+    try Int.fetchOne(db, sql: """
+        SELECT COUNT(*)
+        FROM requests
+        LEFT JOIN approvals ON approvals.request_id = requests.id AND approvals.stage = 'process'
+            AND approvals.grant_id = requests.grant_id
+        WHERE requests.grant_id = ? AND COALESCE(approvals.decided_at, requests.created_at) > ?
+        """, arguments: [grantID, since.timeIntervalSinceReferenceDate]) ?? 0
+}
+
+private func insertReply(_ db: Database, draft: Draft, mode: ReplyMode, at now: Date) throws {
+    try Reply(requestID: draft.requestID, body: draft.body, sources: draft.sources, sha256: draft.sha256,
+              mode: mode, sentAt: now).insert(db)
+}
+
+private func transition(_ db: Database, request: Request, event: RequestEvent, at now: Date,
+                        actor: String) throws -> Request {
+    var updated = request
+    try updated.apply(event)
+    try updated.update(db)
+    try auditTransition(db, at: now, actor: actor, request: updated, from: request.status, event: event)
+    return updated
+}
+
+private func auditTransition(_ db: Database, at now: Date, actor: String, request: Request, from: RequestStatus,
+                             event: RequestEvent, detail: [String: String] = [:]) throws {
+    var detail = detail
+    detail["from"] = from.rawValue
+    detail["to"] = request.status.rawValue
+    detail["grantID"] = request.grantID
+    try audit(db, at: now, actor: actor, requestID: request.id, kind: event.name, detail: detail)
+}
+
+private func audit(_ db: Database, at now: Date, actor: String, requestID: String? = nil, kind: String,
+                   detail: [String: String] = [:]) throws {
+    try AuditEvent(at: now, actor: actor, requestID: requestID, kind: kind, detail: detail).insert(db)
 }
