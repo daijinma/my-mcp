@@ -17,6 +17,94 @@ import Foundation
 @main
 struct CollabCLI {
     static func main() async {
-        fatalError("TODO(phase2)")
+        do {
+            let args = try Arguments(Array(CommandLine.arguments.dropFirst()))
+            if args.command == .mcp {
+                try await CollabMCP { try LocalClient(dataDirectory: args.dataDirectory) }.run()
+                return
+            }
+            let client = try LocalClient(dataDirectory: args.dataDirectory)
+            var output = try await execute(args, client: client)
+            if output.last != UInt8(ascii: "\n") { output.append(UInt8(ascii: "\n")) }
+            try FileHandle.standardOutput.write(contentsOf: output)
+        } catch CLIError.notRunning {
+            writeError(CLIError.notRunning.localizedDescription)
+            exit(2)
+        } catch CLIError.usage(let message) {
+            writeError("\(message)\n\(Arguments.usage)")
+            exit(2)
+        } catch {
+            writeError(error.localizedDescription)
+            exit(1)
+        }
+    }
+
+    static func execute(_ args: Arguments, client: LocalClient) async throws -> Data {
+        switch args.command {
+        case .status:
+            return try await output(client.status(), args) { status in
+                """
+                \(status.name) (\(status.online ? "online" : "offline"))
+                Address: \(status.address)
+                Fingerprint: \(status.fingerprint)
+                Pending approvals: \(status.pendingApprovals)
+                """
+            }
+        case .contacts:
+            return try await output(client.contacts(), args) { contacts in
+                if contacts.isEmpty { return "No contacts." }
+                return contacts.map { contact in
+                    let lastSeen = contact.lastSeenAt?.ISO8601Format() ?? "unknown"
+                    let projects = contact.projects.map { "  \($0.name) — \($0.description)" }
+                    return (["\(contact.name) (\(contact.id)), last seen \(lastSeen)"] + projects)
+                        .joined(separator: "\n")
+                }.joined(separator: "\n")
+            }
+        case let .ask(contact, project, question, session, wait):
+            let created = try await client.ask(.init(
+                contact: contact, project: project, question: question,
+                sessionId: session ?? "cli-\(UUID().uuidString.lowercased())"
+            ))
+            if let wait {
+                return try await output(client.get(created.value.id, wait: wait), args, format: formatRequest)
+            }
+            return output(created, args, format: formatRequest)
+        case let .get(id, wait):
+            return try await output(client.get(id, wait: wait), args, format: formatRequest)
+        case let .cancel(id):
+            return try await output(client.cancel(id), args, format: formatRequest)
+        case .incoming:
+            return try await output(client.incoming(), args) { items in
+                if items.isEmpty { return "No incoming requests awaiting a reply." }
+                return items.map { "\($0.id) from \($0.from) — \($0.project) (\($0.projectPath))\n\($0.question)" }
+                    .joined(separator: "\n\n")
+            }
+        case let .reply(id, answer, sources):
+            let body = try LocalAPI.ReplyBody(answer: answer.read(), sources: sources)
+            return try await output(client.reply(id, body), args, format: formatRequest)
+        case .mcp:
+            throw CLIError.usage("The MCP server runs over stdio.")
+        }
+    }
+
+    private static func output<Value>(
+        _ response: LocalResponse<Value>, _ args: Arguments, format: (Value) -> String
+    ) -> Data {
+        args.json ? response.raw : Data(format(response.value).utf8)
+    }
+
+    private static func formatRequest(_ request: LocalAPI.RequestInfo) -> String {
+        var lines = ["\(request.id) — \(request.status.rawValue)"]
+        if request.status == .held { lines.append("The owner must review the reply in the app.") }
+        if let answer = request.answer { lines.append(answer) }
+        if let sources = request.sources, !sources.isEmpty {
+            lines.append("Sources:")
+            lines.append(contentsOf: sources.map { "  \($0)" })
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func writeError(_ message: String) {
+        try? FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8))
     }
 }
