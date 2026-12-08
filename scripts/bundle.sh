@@ -1,27 +1,30 @@
 #!/bin/zsh
-# Build CollabInbox.app (menu bar app + embedded `collab` CLI) into ./build.
+# Build MyMCP.app (menu bar app + embedded `collab` CLI) into ./build.
 #   scripts/bundle.sh                 release build, signed with the first "Apple Development" identity
 #   SIGN_ID=- scripts/bundle.sh       ad-hoc signing
 #   BUNDLE_ID=com.example.collab ...  override the bundle identifier
+#   VERSION=1.2.0 scripts/bundle.sh   app version (default: latest git tag without the leading v)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 PKG=$ROOT/Packages/CollabKit
-APP=$ROOT/build/CollabInbox.app
+APP=$ROOT/build/MyMCP.app
+# ponytail: bundle ID, data dir, keychain service and collabinbox:// stay from the old name so installs keep identity and friends.
 BUNDLE_ID=${BUNDLE_ID:-dev.collabinbox.app}
-VERSION=$(sed -n 's/^Version: \([0-9.]*\).*/\1/p' docs/design.md | head -1)
+VERSION=${VERSION:-$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')}
+VERSION=${VERSION:-0.0.0}
 SIGN_ID=${SIGN_ID:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development[^"]*\)".*/\1/p' | head -1)}
 SIGN_ID=${SIGN_ID:--}
 
 # ponytail: global git config sets safe.bareRepository=explicit, which breaks SwiftPM checkouts; scoped to this build only.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.bareRepository GIT_CONFIG_VALUE_0=all
-swift build -c release --package-path "$PKG" --product CollabInbox
+swift build -c release --package-path "$PKG" --product MyMCP
 swift build -c release --package-path "$PKG" --product collab
 BIN=$(swift build -c release --package-path "$PKG" --show-bin-path)
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN/CollabInbox" "$APP/Contents/MacOS/CollabInbox"
+cp "$BIN/MyMCP" "$APP/Contents/MacOS/MyMCP"
 cp "$BIN/collab" "$APP/Contents/MacOS/collab"
 
 # App icon: assets/AppIcon.png (512 px) → AppIcon.icns. ponytail: 1024 px slot is upscaled; drop in a 1024 px source when available.
@@ -39,15 +42,15 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
-  <key>CFBundleName</key><string>CollabInbox</string>
-  <key>CFBundleDisplayName</key><string>协作信箱</string>
-  <key>CFBundleExecutable</key><string>CollabInbox</string>
+  <key>CFBundleName</key><string>MyMCP</string>
+  <key>CFBundleDisplayName</key><string>MyMCP</string>
+  <key>CFBundleExecutable</key><string>MyMCP</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
-  <key>NSLocalNetworkUsageDescription</key><string>协作信箱需要访问局域网，以便同事的 Mac 找到你并发送问题。</string>
+  <key>NSLocalNetworkUsageDescription</key><string>MyMCP 需要访问局域网，以便同事的 Mac 找到你并发送问题。</string>
   <key>NSBonjourServices</key><array><string>_collabinbox._tcp</string></array>
   <key>CFBundleURLTypes</key><array><dict>
     <key>CFBundleURLName</key><string>$BUNDLE_ID.link</string>

@@ -161,7 +161,7 @@ private struct FriendsListView: View {
     private var header: some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.myName.isEmpty ? "协作信箱" : model.myName)
+                Text(model.myName.isEmpty ? "MyMCP" : model.myName)
                     .font(.headline)
                     .lineLimit(1)
                 HStack(spacing: 5) {

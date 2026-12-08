@@ -1,15 +1,15 @@
 import CollabUI
 import SwiftUI
 
-struct CollabInboxApp: App {
+struct MyMCPApp: App {
     @NSApplicationDelegateAdaptor(AppController.self) private var controller
 
     var body: some Scene {
-        MenuBarExtra("协作信箱", systemImage: controller.menuIcon) {
+        MenuBarExtra("MyMCP", systemImage: controller.menuIcon) {
             MenuBarRoot(model: controller.model)
         }
         .menuBarExtraStyle(.window)
     }
 }
 
-CollabInboxApp.main()
+MyMCPApp.main()

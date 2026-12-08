@@ -11,7 +11,7 @@ import UserNotifications
 final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     let model = InboxModel()
 
-    private let logger = Logger(subsystem: "CollabInbox", category: "App")
+    private let logger = Logger(subsystem: "MyMCP", category: "App")
     private var node: NodeHost?
     private var cachedFriendLink = ""
     private var mainWindow: NSWindow?
@@ -95,7 +95,7 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
     func showMainWindow() {
         if mainWindow == nil {
             let window = NSWindow(contentViewController: NSHostingController(rootView: MainWindowView(model: model)))
-            window.title = model.myName.isEmpty ? "协作信箱" : "协作信箱 · \(model.myName)"
+            window.title = model.myName.isEmpty ? "MyMCP" : "MyMCP · \(model.myName)"
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.minSize = NSSize(width: 700, height: 480)
             window.setContentSize(NSSize(width: 800, height: 580))
@@ -265,7 +265,7 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         guard let node else { return }
         let running = await node.isRunning
         model.serviceOnline = running
-        mainWindow?.title = model.myName.isEmpty ? "协作信箱" : "协作信箱 · \(model.myName)"
+        mainWindow?.title = model.myName.isEmpty ? "MyMCP" : "MyMCP · \(model.myName)"
         model.fingerprint = node.fingerprint
         model.address = running ? await node.address : ""
         cachedFriendLink = running ? await node.myLink.url : ""
@@ -281,7 +281,7 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
             NearbyPeer(name: $0.name, address: $0.address, fingerprint: $0.fingerprint)
         }
 
-        let refreshError = "无法刷新协作信箱。"
+        let refreshError = "MyMCP 刷新失败。"
         do {
             let core = node.core
             let contacts = try await core.contacts()
@@ -329,7 +329,7 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         for contact in contacts where contact.status == .pending {
             guard seenFriendRequests.insert(contact.id).inserted else { continue }
             postNotification(id: "friend-\(contact.id)", title: "\(contact.name) 请求添加好友",
-                             body: "在协作信箱中查看。")
+                             body: "在 MyMCP 中查看。")
         }
     }
 

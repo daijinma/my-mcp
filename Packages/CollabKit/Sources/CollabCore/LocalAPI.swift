@@ -200,7 +200,7 @@ public enum Prompt {
         }
         let argsJSON = args.map { "\"\($0)\"" }.joined(separator: ", ")
         return """
-        请帮我把「协作信箱 (collab)」配置为本地 MCP 服务器，配置完成后重启或重新加载 MCP，然后调用 `list_contacts` 或 `list_outgoing` 验证连通性：
+        请帮我把「MyMCP (collab)」配置为本地 MCP 服务器，配置完成后重启或重新加载 MCP，然后调用 `list_contacts` 或 `list_outgoing` 验证连通性：
 
         - MCP 名称：`collab`
         - 启动方式：`stdio`

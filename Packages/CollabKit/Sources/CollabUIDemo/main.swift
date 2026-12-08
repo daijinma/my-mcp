@@ -101,7 +101,7 @@ struct DemoApp: App {
             MenuBarRoot(model: model)
         } label: {
             Label(
-                "协作信箱",
+                "MyMCP",
                 systemImage: model.serviceOnline
                     ? (model.totalWaitingCount > 0 ? "tray.full.fill" : "tray")
                     : "tray.slash"

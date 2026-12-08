@@ -1,12 +1,6 @@
 import CollabCore
 import SwiftUI
 
-public enum WorkspaceSelection: Equatable, Hashable, Sendable {
-    case friend(String)
-    case settings
-    case projects
-}
-
 /// Spacious, minimalist two-column macOS window for Collab Inbox.
 public struct MainWindowView: View {
     @Bindable var model: InboxModel
@@ -162,7 +156,7 @@ private struct WorkspaceSidebar: View {
     private var identityHeader: some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.myName.isEmpty ? "协作信箱" : model.myName)
+                Text(model.myName.isEmpty ? "MyMCP" : model.myName)
                     .font(.headline)
                     .lineLimit(1)
                 HStack(spacing: 5) {

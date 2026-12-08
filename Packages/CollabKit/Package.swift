@@ -9,7 +9,7 @@ let package = Package(
         .library(name: "CollabNode", targets: ["CollabNode"]),
         .library(name: "CollabUI", targets: ["CollabUI"]),
         .executable(name: "collab", targets: ["CollabCLI"]),
-        .executable(name: "CollabInbox", targets: ["CollabInbox"]),
+        .executable(name: "MyMCP", targets: ["MyMCP"]),
     ],
     dependencies: [
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
@@ -43,7 +43,7 @@ let package = Package(
         // ponytail: mock-data host for UI work and PNG snapshots.
         .executableTarget(name: "CollabUIDemo", dependencies: ["CollabUI"]),
 
-        // The menu bar app: wires NodeHost to the UI. Bundled into CollabInbox.app by scripts/bundle.sh.
-        .executableTarget(name: "CollabInbox", dependencies: ["CollabNode", "CollabUI"]),
+        // The menu bar app: wires NodeHost to the UI. Bundled into MyMCP.app by scripts/bundle.sh.
+        .executableTarget(name: "MyMCP", dependencies: ["CollabNode", "CollabUI"]),
     ]
 )

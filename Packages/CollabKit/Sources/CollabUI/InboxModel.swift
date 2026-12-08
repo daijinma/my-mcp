@@ -47,6 +47,10 @@ public struct InboxActions {
     public var mcpSetupPrompt: () -> String = { "" }
     /// Bring the main spacious window to front (used from menu bar popover).
     public var openMainWindow: () -> Void = {}
+    /// Ask GitHub for the latest release; result lands in `model.availableUpdate` / `model.updateState`.
+    public var checkForUpdates: () -> Void = {}
+    /// Download `model.availableUpdate`, replace the app bundle and relaunch (falls back to opening the release page).
+    public var installUpdate: () -> Void = {}
 
     public var acceptFriend: (_ contactID: String) -> Void = { _ in }
     public var rejectFriend: (_ contactID: String) -> Void = { _ in }      // also cancels my own `requested` entry
@@ -60,6 +64,26 @@ public struct InboxActions {
     public var setLaunchAtLogin: (_ on: Bool) -> Void = { _ in }
     public var quit: () -> Void = {}
     public init() {}
+}
+
+/// Main window destination. The popover sets `InboxModel.pendingSelection`; MainWindowView consumes and clears it.
+public enum WorkspaceSelection: Equatable, Hashable, Sendable {
+    case friend(String)
+    case settings
+    case projects
+}
+
+/// A GitHub release newer than the running app.
+public struct AppUpdate: Equatable, Sendable {
+    public var version: String          // "1.3.0"
+    public var notes: String            // release body (markdown)
+    public var pageURL: URL             // release page
+    public init(version: String, notes: String, pageURL: URL) { self.version = version; self.notes = notes; self.pageURL = pageURL }
+}
+
+public enum UpdateState: Equatable, Sendable {
+    case idle, checking, upToDate, installing
+    case failed(String)
 }
 
 /// View state for the menu bar app (design §0). UI work may add members; do not rename or remove these.
@@ -92,6 +116,12 @@ public final class InboxModel {
     public var replyDefaults = ReplyDefaults()
     public var mcpClients: [MCPClientStatus] = []
     public var collabBinaryPath = ""
+    /// Running app version (CFBundleShortVersionString); empty when run outside a bundle.
+    public var appVersion = ""
+    public var availableUpdate: AppUpdate?
+    public var updateState: UpdateState = .idle
+    /// Set by the popover before `actions.openMainWindow()`; MainWindowView selects it and sets it back to nil.
+    public var pendingSelection: WorkspaceSelection?
     public var actions = InboxActions()
 
     public init() {}
