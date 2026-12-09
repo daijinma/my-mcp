@@ -133,13 +133,19 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         [.banner, .list]
     }
 
-    /// Clicking a notification opens the main window at that friend's conversation.
+    /// Clicking a notification opens the main window at that friend's exact conversation thread.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
     ) async {
-        let contactID = response.notification.request.content.userInfo["contactID"] as? String
+        let info = response.notification.request.content.userInfo
+        let contactID = info["contactID"] as? String
+        let threadID = info["threadID"] as? String
         await MainActor.run {
-            if let contactID { model.pendingSelection = .friend(contactID) }
+            if let contactID, let threadID {
+                model.pendingSelection = .thread(contactID: contactID, threadID: threadID)
+            } else if let contactID {
+                model.pendingSelection = .friend(contactID)
+            }
             showMainWindow()
         }
     }
@@ -335,6 +341,7 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
             model.heldDrafts = heldDrafts
             model.sessions = sessions
             model.projects = projects
+            model.threads = try await core.threads()
             model.topicStarts = try await core.topicStarts()
             if model.lastError == refreshError { model.lastError = nil }
             notifyNewItems(incoming: incoming, outgoing: outgoing, contacts: contacts)
@@ -353,32 +360,35 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
             let sender = model.contactName(request.contactID)
             let title = request.project.isEmpty ? "\(sender) 发来一条提问" : "\(sender) 问 \(request.project)"
             postNotification(
-                id: "approval-\(request.id)", contactID: request.contactID, title: title,
-                body: String(request.question.prefix(80))
+                id: "approval-\(request.id)", contactID: request.contactID, threadID: request.threadID,
+                title: title, body: String(request.question.prefix(80))
             )
         }
         for request in outgoing where request.status == .sent {
             guard seenReplies.insert(request.id).inserted else { continue }
             model.unreadReplies.insert(request.id)
-            postNotification(id: "reply-\(request.id)", contactID: request.contactID,
+            postNotification(id: "reply-\(request.id)", contactID: request.contactID, threadID: request.threadID,
                              title: "\(model.contactName(request.contactID)) 回复了你",
                              body: String((model.replies[request.id]?.body ?? request.question).prefix(80)))
         }
         for request in incoming where request.status == .held {
             guard seenHeld.insert(request.id).inserted else { continue }
-            postNotification(id: "held-\(request.id)", contactID: request.contactID, title: "回复已拦截，等你确认",
+            postNotification(id: "held-\(request.id)", contactID: request.contactID, threadID: request.threadID,
+                             title: "回复已拦截，等你确认",
                              body: "发给 \(model.contactName(request.contactID)) 的回复疑似含敏感信息或超出目录范围。")
         }
         let failing = Set(model.autoReplyErrors.keys)
         seenFailures.formIntersection(failing)
         for request in incoming where failing.contains(request.id) {
             guard seenFailures.insert(request.id).inserted else { continue }
-            postNotification(id: "autofail-\(request.id)", contactID: request.contactID, title: "自动回复失败",
+            postNotification(id: "autofail-\(request.id)", contactID: request.contactID, threadID: request.threadID,
+                             title: "自动回复失败",
                              body: String((model.autoReplyErrors[request.id] ?? "").prefix(80)))
         }
         for contact in contacts where contact.status == .pending {
             guard seenFriendRequests.insert(contact.id).inserted else { continue }
-            postNotification(id: "friend-\(contact.id)", contactID: nil, title: "\(contact.name) 请求添加好友",
+            postNotification(id: "friend-\(contact.id)", contactID: nil, threadID: nil,
+                             title: "\(contact.name) 请求添加好友",
                              body: "在 MyMCP 中查看。")
         }
     }
@@ -401,13 +411,16 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         NSPasteboard.general.setString(prompt, forType: .string)
     }
 
-    private func postNotification(id: String, contactID: String?, title: String, body: String) {
+    private func postNotification(id: String, contactID: String?, threadID: String? = nil, title: String, body: String) {
         Task {
             guard await notificationAuthorization?.value == true, !isQuitting else { return }
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
-            if let contactID { content.userInfo = ["contactID": contactID] }
+            var info: [AnyHashable: Any] = [:]
+            if let contactID { info["contactID"] = contactID }
+            if let threadID { info["threadID"] = threadID }
+            if !info.isEmpty { content.userInfo = info }
             do {
                 try await UNUserNotificationCenter.current().add(
                     UNNotificationRequest(identifier: id, content: content, trigger: nil)
@@ -460,12 +473,49 @@ extension AppController {
         actions.copyPrompt = { [weak self] id in
             self?.perform("无法生成提示词。") { app in try await app.copyPrompt(for: id) }
         }
+        actions.createThread = { [weak self] contactID, title, project in
+            let id = UUID().uuidString.lowercased()
+            let now = Date()
+            if let self {
+                self.model.threads.insert(
+                    ConversationThread(id: id, contactID: contactID, title: title, project: project, createdAt: now, updatedAt: now),
+                    at: 0
+                )
+                self.model.pendingSelection = .thread(contactID: contactID, threadID: id)
+                self.perform("无法新建话题。") { app in
+                    _ = try await app.requireNode().core.createThread(contactID: contactID, title: title, project: project, id: id)
+                }
+            }
+            return id
+        }
         actions.startNewTopic = { [weak self] contactID in
-            self?.perform("无法开始新话题。") { app in try await app.requireNode().core.startNewTopic(contactID: contactID) }
+            _ = self?.model.actions.createThread(contactID, "", "")
+        }
+        actions.renameThread = { [weak self] threadID, title in
+            self?.perform("无法重命名话题。") { app in
+                _ = try await app.requireNode().core.renameThread(threadID, title: title)
+            }
+        }
+        actions.resetThreadSession = { [weak self] threadID in
+            self?.perform("无法重置 AI 会话。") { app in
+                try await app.requireNode().core.resetThreadSession(threadID)
+            }
+        }
+        actions.archiveThread = { [weak self] threadID in
+            self?.perform("无法归档话题。") { app in
+                try await app.requireNode().core.archiveThread(threadID, archived: true)
+            }
         }
         actions.markRead = { [weak self] contactID in
             guard let self else { return }
             model.unreadReplies.subtract(model.outgoing.filter { $0.contactID == contactID }.map(\.id))
+            updateBadge()
+        }
+        actions.markThreadRead = { [weak self] contactID, threadID in
+            guard let self else { return }
+            model.unreadReplies.subtract(
+                model.outgoing.filter { $0.contactID == contactID && $0.threadID == threadID }.map(\.id)
+            )
             updateBadge()
         }
         actions.replyManually = { [weak self] id, text in
@@ -488,14 +538,25 @@ extension AppController {
                 _ = try await app.requireNode().core.revokeGrant(id)
             }
         }
-        actions.ask = { [weak self] id, project, question in
+        actions.askInThread = { [weak self] id, threadID, project, question in
             self?.perform("无法发送提问。") { app in
                 do {
-                    _ = try await app.requireNode().ask(contactID: id, sessionID: "gui-" + id, project: project, question: question)
+                    let resolvedThreadID = threadID ?? UUID().uuidString.lowercased()
+                    let req = try await app.requireNode().ask(
+                        contactID: id, sessionID: "gui-" + id, project: project, question: question,
+                        threadID: resolvedThreadID
+                    )
+                    if threadID == nil, let tid = req.threadID {
+                        app.model.pendingSelection = .thread(contactID: id, threadID: tid)
+                    }
                 } catch CollabError.outOfScope {
                     app.model.lastError = "对方没有共享这个项目。"
                 }
             }
+        }
+        actions.ask = { [weak self] id, project, question in
+            let tid = self?.model.preferredThread(for: id)?.id
+            self?.model.actions.askInThread(id, tid, project, question)
         }
         actions.setAutoReply = { [weak self] preset in
             self?.perform("无法设置自动回复。") { app in
@@ -581,6 +642,11 @@ extension AppController {
         actions.rejectFriend = { [weak self] id in
             self?.perform("无法移除好友请求。") { app in
                 try await app.requireNode().rejectFriend(id)
+            }
+        }
+        actions.setContactAlias = { [weak self] contactID, alias in
+            self?.perform("无法保存好友备注。") { app in
+                _ = try await app.requireNode().core.setContactAlias(contactID, alias: alias)
             }
         }
         actions.addNearby = { [weak self] peer in

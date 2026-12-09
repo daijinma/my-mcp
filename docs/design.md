@@ -1,7 +1,30 @@
 # MyMCP (Collab Inbox) — Design
 
-Version: 1.3.0 · Date: 2026-12-08 · Status: Draft
+Version: 1.4.0 · Date: 2026-12-09 · Status: Draft
 Product name: **MyMCP** (`MyMCP.app`). Former working name 协作信箱 / `CollabInbox`.
+
+## 0c. Revision 1.4
+
+- **Persistent conversation threads (supersedes 1.3 single-thread per friend).** Each consultation topic is a first-class
+  `ConversationThread` (`threads` table) with a shared `thread_id` carried on `POST /v1/requests` (`thread_id`, optional
+  `thread_title`). Both peers store requests under the same `thread_id`, so a friend can have multiple long-running,
+  parallel topics that never bleed into each other. Older peers that omit `thread_id` fall back to the friend's latest
+  active thread (and `new_topic: true` still starts a new thread).
+- **Fixed per-thread native AI sessions.** On the answering side, each `thread_id` binds its own local `(ai_tool,
+  folder_path, ai_session_id, ai_session_synced_at)`. Auto-reply reuses native session resume across all supported local
+  AI CLIs (`claude`/`claude<N>`, `codex`, `gemini`, `agy`, `opencode`) so follow-up turns stay inside the same fixed AI
+  session instead of cold-starting from truncated history. Any human manual replies or outgoing exchanges that happened
+  since `ai_session_synced_at` are passed as `<recent_updates>` on resume. If tool/folder changes, the user resets the AI
+  session, or resume fails, auto-reply seamlessly falls back to a fresh local session seeded with the thread's `<history>`.
+- **Permissions unchanged.** Approval granularity stays `allowOnce` / `allowToday` / `allowAlways` (plus legacy
+  `allowSession` / `allowTemporary`).
+- **MCP & CLI threads.** `ask` accepts optional `thread_id` and `title` and returns `thread_id` (omitting `thread_id` in
+  MCP/CLI starts a fresh thread). New MCP tools `list_threads` and `get_thread` let an AI in any window resume an ongoing
+  topic.
+- **Sidebar UI & friend remarks.** Left sidebar shows collapsible friend groups with their active threads and a quick
+  「+ 新话题」button; right pane shows the selected thread with its title, AI session badge,「重置 AI 会话」, and
+  「新话题」. Owners can also set/clear a local remark (`contacts.alias`) per friend from the sidebar context menu or
+  conversation top bar; display names, notifications, and MCP/CLI lookups honor the remark (falling back to original name).
 
 ## 0b. Revision 1.3
 

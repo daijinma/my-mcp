@@ -136,6 +136,62 @@ public final class Store: Sendable {
                 ALTER TABLE requests ADD COLUMN new_topic INTEGER;
                 """)
         }
+        migrator.registerMigration("collab-v1.4") { db in
+            // Persistent multi-thread conversations per friend, each binding its own local AI session ID.
+            try db.execute(sql: """
+                CREATE TABLE threads (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL DEFAULT '',
+                    project TEXT NOT NULL DEFAULT '',
+                    folder_path TEXT,
+                    ai_tool TEXT,
+                    ai_session_id TEXT,
+                    ai_session_synced_at REAL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX threads_contact_updated ON threads(contact_id, updated_at DESC);
+                ALTER TABLE requests ADD COLUMN thread_id TEXT;
+                CREATE INDEX requests_thread_created ON requests(contact_id, thread_id, created_at);
+                """)
+            // Migrate existing pre-1.4 requests into one default thread per contact so history stays intact.
+            let contactRows = try Row.fetchAll(db, sql: """
+                SELECT contact_id, MIN(created_at) AS first_at, MAX(created_at) AS last_at
+                FROM requests
+                GROUP BY contact_id
+                """)
+            for row in contactRows {
+                let contactID: String = row["contact_id"]
+                let firstAt: Double = row["first_at"]
+                let lastAt: Double = row["last_at"]
+                let threadID = "default-\(contactID)"
+                let firstQuestion: String = try String.fetchOne(
+                    db,
+                    sql: "SELECT question FROM requests WHERE contact_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                    arguments: [contactID]
+                ) ?? ""
+                let trimmed = firstQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .components(separatedBy: .newlines).first ?? ""
+                let title = trimmed.isEmpty ? "默认话题" : String(trimmed.prefix(28))
+                try db.execute(
+                    sql: """
+                        INSERT OR IGNORE INTO threads (id, contact_id, title, project, status, created_at, updated_at)
+                        VALUES (?, ?, ?, '', 'active', ?, ?)
+                        """,
+                    arguments: [threadID, contactID, title, firstAt, lastAt]
+                )
+                try db.execute(
+                    sql: "UPDATE requests SET thread_id = ? WHERE contact_id = ? AND thread_id IS NULL",
+                    arguments: [threadID, contactID]
+                )
+            }
+        }
+        migrator.registerMigration("collab-v1.5") { db in
+            // Local owner-set remark / nickname per friend.
+            try db.execute(sql: "ALTER TABLE contacts ADD COLUMN alias TEXT;")
+        }
         try migrator.migrate(db)
     }
 }
@@ -158,6 +214,8 @@ extension CollabRecord {
         "grantID": "grant_id", "createdAt": "created_at", "expiresAt": "expires_at",
         "clientRequestID": "client_request_id", "remoteID": "remote_id",
         "folderPath": "folder_path", "aiTool": "ai_tool", "newTopic": "new_topic",
+        "threadID": "thread_id", "aiSessionID": "ai_session_id", "aiSessionSyncedAt": "ai_session_synced_at",
+        "updatedAt": "updated_at",
         "requestID": "request_id", "sources": "sources_json", "flags": "flags_json",
         "sentAt": "sent_at", "fetchedAt": "fetched_at", "idleTimeout": "idle_timeout_s",
         "lastUsedAt": "last_used_at", "revokedAt": "revoked_at", "contentSHA256": "content_sha256",
@@ -184,6 +242,7 @@ extension CollabRecord {
 }
 
 extension Contact: CollabRecord { public static let databaseTableName = "contacts" }
+extension ConversationThread: CollabRecord { public static let databaseTableName = "threads" }
 extension Project: CollabRecord { public static let databaseTableName = "projects" }
 extension Request: CollabRecord { public static let databaseTableName = "requests" }
 extension Draft: CollabRecord { public static let databaseTableName = "drafts" }

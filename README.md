@@ -6,8 +6,9 @@ peer-to-peer over the LAN, no server, answers come from the other person's own l
 - **Ask** a friend from the app, or from your AI through the bundled MCP server (`collab mcp`).
 - **Answer**: incoming questions wait for your approval; once allowed, your local AI answers read-only inside the folder you
   chose. Replies that look like secrets or cite files outside that folder are held for you to check.
-- **Conversations** are kept per friend in both directions, so follow-up questions have context on both sides;
-  「新话题」 starts fresh for both AIs.
+- **Conversations** are persistent multi-topic threads per friend (`thread_id` shared by both sides, each binding its own
+  local AI CLI session via native resume with automatic history fallback). Start parallel「新话题」threads anytime from
+  the sidebar or via MCP (`list_threads` / `get_thread` / `ask`).
 - **Alerts**: notifications for new questions and replies, a count on the menu bar icon and the Dock.
 - **Friends** are added by a link (`collabinbox://add?...`) or from "nearby" Macs on the same network. Connections are TLS,
   pinned to each friend's certificate.

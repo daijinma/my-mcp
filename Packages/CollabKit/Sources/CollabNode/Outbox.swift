@@ -75,8 +75,15 @@ extension NodeHost {
                     try await core.updateOutgoing(id, status: state.status, reply: state.reply?.reply(for: id))
                 }
             } else {
+                let threadTitle: String?
+                if let tid = request.threadID, let thread = try? await core.thread(tid), !thread.title.isEmpty {
+                    threadTitle = thread.title
+                } else {
+                    threadTitle = nil
+                }
                 let body = Submission(clientRequestId: id, sessionId: request.sessionID, project: request.project,
-                                      question: request.question, newTopic: request.newTopic)
+                                      question: request.question, newTopic: request.newTopic,
+                                      threadId: request.threadID, threadTitle: threadTitle)
                 let state = try await call(PeerStatus.self, peer, path: "/v1/requests", method: "POST", body: LocalAPI.encoder.encode(body))
                 // A retried submission may already be terminal. Fetch its reply before committing sent.
                 if state.status == .sent {

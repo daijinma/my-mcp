@@ -78,7 +78,9 @@ struct Ticket: Codable { let id: String }
 struct FriendStatus: Codable { let status: String; let token: String? }
 struct Submission: Codable {
     let clientRequestId, sessionId, project, question: String
-    var newTopic: Bool? = nil   // optional, so older peers ignore it and older senders omit it
+    var newTopic: Bool? = nil     // optional, so older peers ignore it and older senders omit it
+    var threadId: String? = nil   // shared persistent thread ID across both peers (v1.4+)
+    var threadTitle: String? = nil
 }
 struct PeerStatus: Codable {
     let id: String

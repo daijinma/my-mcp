@@ -22,7 +22,7 @@ public struct MainWindowView: View {
 
         HStack(spacing: 0) {
             WorkspaceSidebar(model: model, selection: $selection)
-                .frame(width: 232)
+                .frame(width: 248)
 
             Divider()
 
@@ -50,22 +50,28 @@ public struct MainWindowView: View {
         }
         .onChange(of: model.pendingSelection) { _, _ in consumePendingSelection() }
         .onChange(of: model.activeContacts.map(\.id)) { _, _ in ensureSelection() }
+        .onChange(of: model.threads.map(\.id)) { _, _ in ensureSelection() }
     }
 
     @ViewBuilder
     private var detailPane: some View {
         switch selection {
+        case .thread(let contactID, let threadID) where model.contacts.contains(where: { $0.id == contactID }):
+            FriendConversationPane(model: model, contactID: contactID, threadID: threadID)
+                .id("\(contactID)::\(threadID)")
         case .friend(let contactID) where model.contacts.contains(where: { $0.id == contactID }):
-            FriendConversationPane(model: model, contactID: contactID)
-                .id(contactID)
+            let resolvedThreadID = model.preferredThread(for: contactID)?.id
+            FriendConversationPane(model: model, contactID: contactID, threadID: resolvedThreadID)
+                .id("\(contactID)::\(resolvedThreadID ?? "new")")
         case .settings:
             WorkspaceSettingsPane(model: model)
         case .projects:
             WorkspaceProjectsPane(model: model)
         default:
             if let first = model.activeContacts.first {
-                FriendConversationPane(model: model, contactID: first.id)
-                    .id(first.id)
+                let resolvedThreadID = model.preferredThread(for: first.id)?.id
+                FriendConversationPane(model: model, contactID: first.id, threadID: resolvedThreadID)
+                    .id("\(first.id)::\(resolvedThreadID ?? "new")")
             } else {
                 WorkspaceEmptyPane(
                     model: model,
@@ -77,17 +83,46 @@ public struct MainWindowView: View {
 
     private func consumePendingSelection() {
         guard let pending = model.pendingSelection else { return }
-        selection = pending
+        if case .friend(let contactID) = pending, let preferred = model.preferredThread(for: contactID) {
+            selection = .thread(contactID: contactID, threadID: preferred.id)
+        } else {
+            selection = pending
+        }
         model.pendingSelection = nil
     }
 
     private func ensureSelection() {
         if selection == nil, let first = model.activeContacts.first {
-            selection = .friend(first.id)
-        } else if case .friend(let id) = selection,
-                  !model.activeContacts.contains(where: { $0.id == id }) {
-            selection = model.activeContacts.first.map { .friend($0.id) }
+            if let thread = model.preferredThread(for: first.id) {
+                selection = .thread(contactID: first.id, threadID: thread.id)
+            } else {
+                selection = .friend(first.id)
+            }
+        } else if case .friend(let id) = selection {
+            if !model.activeContacts.contains(where: { $0.id == id }) {
+                selection = defaultSelection()
+            } else if let thread = model.preferredThread(for: id) {
+                selection = .thread(contactID: id, threadID: thread.id)
+            }
+        } else if case .thread(let contactID, let threadID) = selection {
+            if !model.activeContacts.contains(where: { $0.id == contactID }) {
+                selection = defaultSelection()
+            } else if !model.threads(for: contactID).contains(where: { $0.id == threadID }) {
+                if let fallback = model.preferredThread(for: contactID) {
+                    selection = .thread(contactID: contactID, threadID: fallback.id)
+                } else {
+                    selection = .friend(contactID)
+                }
+            }
         }
+    }
+
+    private func defaultSelection() -> WorkspaceSelection? {
+        guard let first = model.activeContacts.first else { return nil }
+        if let thread = model.preferredThread(for: first.id) {
+            return .thread(contactID: first.id, threadID: thread.id)
+        }
+        return .friend(first.id)
     }
 }
 
@@ -101,6 +136,11 @@ private struct WorkspaceSidebar: View {
     @State private var showAddLink = false
     @State private var linkInput = ""
     @State private var copiedLink = false
+    @State private var collapsedFriends: Set<String> = []
+    @State private var renamingThreadID: String?
+    @State private var renameDraft = ""
+    @State private var aliasingContact: Contact?
+    @State private var aliasDraft = ""
 
     private var effectivePermission: PermissionMode {
         if model.replyDefaults.permission == .allowToday, !model.replyDefaults.allowsAutoProcess() {
@@ -284,8 +324,8 @@ private struct WorkspaceSidebar: View {
     }
 
     private var friendsSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            SectionTitle("好友")
+        VStack(alignment: .leading, spacing: 6) {
+            SectionTitle("好友与话题")
                 .padding(.horizontal, 4)
 
             if model.activeContacts.isEmpty && model.requestedContacts.isEmpty {
@@ -296,46 +336,7 @@ private struct WorkspaceSidebar: View {
                     .padding(.vertical, 8)
             } else {
                 ForEach(model.activeContacts) { contact in
-                    let isSelected = selection == .friend(contact.id)
-                    let waiting = model.waitingCount(contact.id)
-                    let unread = model.unreadCount(contact.id)
-                    let lastMsg = model.timeline(for: contact.id).last
-
-                    Button {
-                        selection = .friend(contact.id)
-                    } label: {
-                        HStack(spacing: 8) {
-                            OnlineDot(online: UIFormat.isOnline(contact.lastSeenAt), size: 8)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(contact.name)
-                                    .font(.callout.weight(isSelected ? .semibold : .medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(lastMsg?.question ?? UIFormat.onlineLabel(contact.lastSeenAt))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 4)
-                            if waiting + unread > 0 {
-                                // Red: something waits for my decision. Blue: only new replies to read.
-                                Text("\(waiting + unread)")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(waiting > 0 ? Color.red : Color.blue, in: Capsule())
-                            }
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 7)
-                        .background(
-                            isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+                    friendGroup(contact)
                 }
 
                 ForEach(model.requestedContacts) { contact in
@@ -357,6 +358,238 @@ private struct WorkspaceSidebar: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                 }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { renamingThreadID != nil },
+            set: { if !$0 { renamingThreadID = nil } }
+        )) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("重命名话题")
+                    .font(.headline)
+                TextField("输入话题名称", text: $renameDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(commitSidebarRename)
+                HStack {
+                    Spacer()
+                    Button("取消") { renamingThreadID = nil }
+                    Button("保存", action: commitSidebarRename)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(16)
+            .frame(width: 300)
+        }
+        .sheet(item: $aliasingContact) { contact in
+            ContactAliasSheet(contact: contact, aliasText: $aliasDraft) { newAlias in
+                model.actions.setContactAlias(contact.id, newAlias)
+                aliasingContact = nil
+            } onCancel: {
+                aliasingContact = nil
+            }
+        }
+    }
+
+    private func commitSidebarRename() {
+        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let tid = renamingThreadID, !trimmed.isEmpty else { return }
+        model.actions.renameThread(tid, trimmed)
+        renamingThreadID = nil
+    }
+
+    @ViewBuilder
+    private func friendGroup(_ contact: Contact) -> some View {
+        let contactThreads = model.threads(for: contact.id)
+        let isCollapsed = collapsedFriends.contains(contact.id)
+        let waiting = model.waitingCount(contact.id)
+        let unread = model.unreadCount(contact.id)
+        let isFriendOnlySelected = selection == .friend(contact.id) && contactThreads.isEmpty
+
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        if isCollapsed { collapsedFriends.remove(contact.id) }
+                        else { collapsedFriends.insert(contact.id) }
+                    }
+                } label: {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    collapsedFriends.remove(contact.id)
+                    if let preferred = model.preferredThread(for: contact.id) {
+                        selection = .thread(contactID: contact.id, threadID: preferred.id)
+                    } else {
+                        selection = .friend(contact.id)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        OnlineDot(online: UIFormat.isOnline(contact.lastSeenAt), size: 7)
+                        Text(contact.displayName)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        if (isCollapsed || contactThreads.isEmpty) && waiting + unread > 0 {
+                            Text("\(waiting + unread)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1)
+                                .background(waiting > 0 ? Color.red : Color.blue, in: Capsule())
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(contact.alias != nil ? "原名：\(contact.name)（右键可修改备注）" : "右键可设置好友备注")
+
+                Button {
+                    collapsedFriends.remove(contact.id)
+                    let newID = model.actions.createThread(contact.id, "", "")
+                    selection = .thread(contactID: contact.id, threadID: newID)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("与 \(contact.displayName) 开启新话题")
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .background(
+                isFriendOnlySelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .contextMenu {
+                Button("设置备注…") {
+                    aliasDraft = contact.alias ?? ""
+                    aliasingContact = contact
+                }
+                if contact.alias != nil {
+                    Button("清除备注（恢复原名 \(contact.name)）") {
+                        model.actions.setContactAlias(contact.id, nil)
+                    }
+                }
+                Divider()
+                Button("开启新话题") {
+                    collapsedFriends.remove(contact.id)
+                    let newID = model.actions.createThread(contact.id, "", "")
+                    selection = .thread(contactID: contact.id, threadID: newID)
+                }
+            }
+
+            if !isCollapsed {
+                if contactThreads.isEmpty {
+                    Button {
+                        let newID = model.actions.createThread(contact.id, "", "")
+                        selection = .thread(contactID: contact.id, threadID: newID)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus.bubble")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            Text("开启新话题…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.leading, 22)
+                        .padding(.trailing, 8)
+                        .padding(.vertical, 5)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    ForEach(contactThreads) { thread in
+                        threadRow(thread, contact: contact)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func threadRow(_ thread: ConversationThread, contact: Contact) -> some View {
+        let isSelected = selection == .thread(contactID: contact.id, threadID: thread.id)
+        let waiting = model.waitingCount(contactID: contact.id, threadID: thread.id)
+        let unread = model.unreadCount(contactID: contact.id, threadID: thread.id)
+        let hasSession = thread.aiSessionID != nil
+
+        Button {
+            selection = .thread(contactID: contact.id, threadID: thread.id)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: hasSession ? "bolt.horizontal.circle.fill" : "bubble.left")
+                    .font(.system(size: 10))
+                    .foregroundStyle(hasSession ? Color.green : (isSelected ? Color.accentColor : Color.secondary.opacity(0.75)))
+                    .frame(width: 12)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(model.threadTitle(thread))
+                        .font(.caption.weight(isSelected ? .semibold : .regular))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        if hasSession, let tool = thread.aiTool, !tool.isEmpty {
+                            Text(model.aiToolTitle(tool))
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Text("·")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                        }
+                        Text(UIFormat.relativeAgo(from: thread.updatedAt))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if waiting + unread > 0 {
+                    Text("\(waiting + unread)")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(waiting > 0 ? Color.red : Color.blue, in: Capsule())
+                }
+            }
+            .padding(.leading, 20)
+            .padding(.trailing, 8)
+            .padding(.vertical, 5.5)
+            .background(
+                isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button("重命名话题…") {
+                renameDraft = model.threadTitle(thread)
+                renamingThreadID = thread.id
+            }
+            Button("重置 AI 会话") {
+                model.actions.resetThreadSession(thread.id)
+            }
+            .disabled(!hasSession)
+            Divider()
+            Button("归档话题", role: .destructive) {
+                model.actions.archiveThread(thread.id)
             }
         }
     }
@@ -442,20 +675,30 @@ private struct WorkspaceSidebar: View {
     }
 }
 
-// MARK: - Right Pane: Unified Friend Conversation
+// MARK: - Right Pane: Persistent Thread Conversation
 
 private struct FriendConversationPane: View {
     @Environment(\.isSnapshotRender) private var isSnapshotRender
     @Bindable var model: InboxModel
     let contactID: String
+    let threadID: String?
 
     @Environment(\.controlActiveState) private var activeState
     @State private var askProject = ""
     @State private var askText = ""
     @State private var toastText: String?
+    @State private var showRenameSheet = false
+    @State private var renameText = ""
+    @State private var showAliasSheet = false
+    @State private var aliasText = ""
 
     private var contact: Contact? {
         model.contacts.first { $0.id == contactID }
+    }
+
+    private var thread: ConversationThread? {
+        guard let threadID else { return nil }
+        return model.threads.first { $0.id == threadID }
     }
 
     private var activeGrants: [Grant] {
@@ -463,40 +706,30 @@ private struct FriendConversationPane: View {
     }
 
     private var timeline: [Request] {
-        model.timeline(for: contactID)
+        model.timeline(for: contactID, threadID: threadID)
     }
 
-    /// First message of the current topic; the divider goes above it (or at the end if nothing came yet).
-    private var topicStart: (date: Date, firstID: String?)? {
-        model.topicStarts[contactID].map { start in (start, timeline.first { $0.createdAt >= start }?.id) }
-    }
-
-    private func topicDivider(_ date: Date) -> some View {
-        HStack(spacing: 8) {
-            VStack { Divider() }
-            Text("新话题 · \(UIFormat.relativeAgo(from: date))")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize()
-            VStack { Divider() }
-        }
-        .padding(.vertical, 2)
+    private var currentUnreadCount: Int {
+        if let threadID { return model.unreadCount(contactID: contactID, threadID: threadID) }
+        return model.unreadCount(contactID)
     }
 
     @ViewBuilder
     private func timelineRows(_ items: [Request]) -> some View {
         ForEach(items) { req in
-            if let start = topicStart, start.firstID == req.id { topicDivider(start.date) }
             timelineItem(req)
                 .id(req.id)
         }
-        if let start = topicStart, start.firstID == nil, !items.isEmpty { topicDivider(start.date) }
     }
 
-    /// Replies count as read once this conversation is on screen in the key window.
+    /// Replies count as read once this conversation thread is on screen in the key window.
     private func markReadIfVisible() {
-        guard !isSnapshotRender, activeState == .key, model.unreadCount(contactID) > 0 else { return }
-        model.actions.markRead(contactID)
+        guard !isSnapshotRender, activeState == .key, currentUnreadCount > 0 else { return }
+        if let threadID {
+            model.actions.markThreadRead(contactID, threadID)
+        } else {
+            model.actions.markRead(contactID)
+        }
     }
 
     var body: some View {
@@ -540,10 +773,10 @@ private struct FriendConversationPane: View {
                                     Image(systemName: "bubble.left.and.bubble.right")
                                         .font(.title2)
                                         .foregroundStyle(.tertiary)
-                                    Text("还没有对话记录")
+                                    Text(thread == nil ? "还没有对话记录" : "「\(model.threadTitle(thread!))」还没有消息")
                                         .font(.callout.weight(.medium))
                                         .foregroundStyle(.secondary)
-                                    Text("直接在下方输入问题发给 \(contact?.name ?? "对方")，无需对方提前共享目录。")
+                                    Text("直接在下方发消息给 \(contact?.displayName ?? "对方")，双方会在当前话题的固定会话中持续沟通。")
                                         .font(.caption)
                                         .foregroundStyle(.tertiary)
                                 }
@@ -565,8 +798,44 @@ private struct FriendConversationPane: View {
             composerBar
         }
         .onAppear(perform: markReadIfVisible)
-        .onChange(of: model.unreadCount(contactID)) { _, _ in markReadIfVisible() }
+        .onChange(of: currentUnreadCount) { _, _ in markReadIfVisible() }
         .onChange(of: activeState) { _, _ in markReadIfVisible() }
+        .sheet(isPresented: $showRenameSheet) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("重命名话题")
+                    .font(.headline)
+                TextField("输入话题名称", text: $renameText)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(commitRename)
+                HStack {
+                    Spacer()
+                    Button("取消") { showRenameSheet = false }
+                    Button("保存", action: commitRename)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(16)
+            .frame(width: 300)
+        }
+        .sheet(isPresented: $showAliasSheet) {
+            if let contact {
+                ContactAliasSheet(contact: contact, aliasText: $aliasText) { newAlias in
+                    model.actions.setContactAlias(contact.id, newAlias)
+                    showAliasSheet = false
+                    showToast(newAlias == nil ? "已恢复好友原名" : "已更新好友备注")
+                } onCancel: {
+                    showAliasSheet = false
+                }
+            }
+        }
+    }
+
+    private func commitRename() {
+        let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let tid = thread?.id, !trimmed.isEmpty else { return }
+        model.actions.renameThread(tid, trimmed)
+        showRenameSheet = false
     }
 
     private func scrollToLatest(_ proxy: ScrollViewProxy) {
@@ -577,42 +846,130 @@ private struct FriendConversationPane: View {
 
     private var topBar: some View {
         HStack(spacing: 10) {
-            Text(contact?.name ?? model.contactName(contactID))
-                .font(.title3.weight(.semibold))
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(thread.map { model.threadTitle($0) } ?? (contact?.displayName ?? model.contactName(contactID)))
+                        .font(.title3.weight(.semibold))
+                        .lineLimit(1)
 
-            if let contact {
-                HStack(spacing: 5) {
-                    OnlineDot(online: UIFormat.isOnline(contact.lastSeenAt))
-                    Text(UIFormat.onlineLabel(contact.lastSeenAt))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if let thread {
+                        Button {
+                            renameText = model.threadTitle(thread)
+                            showRenameSheet = true
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("重命名话题")
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    if let contact {
+                        Button {
+                            aliasText = contact.alias ?? ""
+                            showAliasSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                OnlineDot(online: UIFormat.isOnline(contact.lastSeenAt), size: 6)
+                                Text(contact.displayName)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                if contact.alias != nil && contact.displayName != contact.name {
+                                    Text("(\(contact.name))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Text("· \(UIFormat.onlineLabel(contact.lastSeenAt))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "tag")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击设置好友备注（原名：\(contact.name)）")
+                    }
+
+                    if let thread {
+                        threadSessionBadge(thread)
+                    }
                 }
             }
 
-            Spacer()
-
-            if let contact, !contact.directory.isEmpty {
-                Text("共享项目：\(contact.directory.map(\.name).joined(separator: "、"))")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-            }
+            Spacer(minLength: 8)
 
             Button {
-                model.actions.startNewTopic(contactID)
-                toastText = "已开始新话题，之前的对话不再带入 AI 上下文"
+                _ = model.actions.createThread(contactID, "", "")
+                showToast("已开启新话题，原有话题保留在左侧列表")
             } label: {
                 Label("新话题", systemImage: "plus.bubble")
                     .font(.caption)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(timeline.isEmpty)
-            .help("之后双方 AI 回答时不再带入之前的问答。你下次提问时，对方那边也会一起开始新话题。")
+            .help("开启一个新的独立咨询话题；旧话题及其固定 AI 会话仍保留在左侧列表中，随时可切回继续聊。")
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
+    }
+
+    @ViewBuilder
+    private func threadSessionBadge(_ thread: ConversationThread) -> some View {
+        let hasSession = thread.aiSessionID != nil
+        let label = if hasSession {
+            "\(model.aiToolTitle(thread.aiTool)) · 固定会话"
+        } else {
+            "独立话题 · \(String(thread.id.prefix(8)))"
+        }
+        let pill = HStack(spacing: 4) {
+            Image(systemName: hasSession ? "bolt.horizontal.circle.fill" : "link.circle")
+                .font(.system(size: 10))
+            Text(label)
+                .font(.caption2.weight(.medium))
+        }
+        .foregroundStyle(hasSession ? Color.green : Color.secondary)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background((hasSession ? Color.green : Color.secondary).opacity(0.11), in: Capsule())
+
+        if isSnapshotRender {
+            pill
+        } else {
+            Menu {
+                Text("Thread ID: \(thread.id)")
+                if let sid = thread.aiSessionID {
+                    Text("本地 AI Session: \(sid)")
+                }
+                Divider()
+                Button("复制 Thread ID") {
+                    Pasteboard.copy(thread.id)
+                    showToast("已复制 Thread ID（可用于 MCP 追问）")
+                }
+                Button("重命名话题…") {
+                    renameText = model.threadTitle(thread)
+                    showRenameSheet = true
+                }
+                if hasSession {
+                    Button("重置本地 AI 会话") {
+                        model.actions.resetThreadSession(thread.id)
+                        showToast("已重置本地 AI 会话，下次回复将重新建链并带入话题历史")
+                    }
+                }
+                Divider()
+                Button("归档话题", role: .destructive) {
+                    model.actions.archiveThread(thread.id)
+                }
+            } label: {
+                pill
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(hasSession ? "该话题已绑定固定本地 AI 会话，追问会自动续聊；点击可复制 ID 或重置会话" : "双方共享同一个 Thread ID，首次自动回复后会绑定本端固定 AI 会话")
+        }
     }
 
     private var grantsStrip: some View {
@@ -668,14 +1025,14 @@ private struct FriendConversationPane: View {
             WorkspaceIncomingCard(
                 model: model,
                 request: req,
-                senderName: contact?.name ?? model.contactName(contactID),
+                senderName: contact?.displayName ?? model.contactName(contactID),
                 onToast: showToast
             )
         } else {
             WorkspaceOutgoingCard(
                 model: model,
                 request: req,
-                recipientName: contact?.name ?? model.contactName(contactID),
+                recipientName: contact?.displayName ?? model.contactName(contactID),
                 onToast: showToast
             )
         }
@@ -705,7 +1062,7 @@ private struct FriendConversationPane: View {
             }
 
             if isSnapshotRender {
-                Text("给 \(contact?.name ?? "对方") 发消息，回车发送…")
+                Text("在当前话题中继续提问，回车发送…")
                     .font(.callout)
                     .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -717,7 +1074,7 @@ private struct FriendConversationPane: View {
                             .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
                     )
             } else {
-                TextField("给 \(contact?.name ?? "对方") 发消息，回车发送…", text: $askText, axis: .vertical)
+                TextField("在当前话题中继续提问，回车发送…", text: $askText, axis: .vertical)
                     .lineLimit(1...4)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(send)
@@ -731,7 +1088,10 @@ private struct FriendConversationPane: View {
         .padding(.vertical, 12)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
         .onAppear {
-            if !askProject.isEmpty && !projects.contains(where: { $0.name == askProject }) {
+            if askProject.isEmpty, let threadProj = thread?.project, !threadProj.isEmpty,
+               projects.contains(where: { $0.name == threadProj }) {
+                askProject = threadProj
+            } else if !askProject.isEmpty && !projects.contains(where: { $0.name == askProject }) {
                 askProject = ""
             }
         }
@@ -742,7 +1102,7 @@ private struct FriendConversationPane: View {
         guard !question.isEmpty else { return }
         let projects = contact?.directory ?? []
         let project = projects.contains(where: { $0.name == askProject }) ? askProject : ""
-        model.actions.ask(contactID, project, question)
+        model.actions.askInThread(contactID, threadID, project, question)
         askText = ""
     }
 
@@ -774,6 +1134,44 @@ private struct FriendConversationPane: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 7)
         .background(tint.opacity(0.08))
+    }
+}
+
+private struct ContactAliasSheet: View {
+    let contact: Contact
+    @Binding var aliasText: String
+    let onSave: (String?) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("设置好友备注")
+                .font(.headline)
+            Text("原名：\(contact.name)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("输入备注名（留空恢复原名）", text: $aliasText)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(submit)
+            HStack {
+                if contact.alias != nil {
+                    Button("清除备注", role: .destructive) {
+                        onSave(nil)
+                    }
+                }
+                Spacer()
+                Button("取消", action: onCancel)
+                Button("保存", action: submit)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(16)
+        .frame(width: 320)
+    }
+
+    private func submit() {
+        let trimmed = aliasText.trimmingCharacters(in: .whitespacesAndNewlines)
+        onSave(trimmed.isEmpty ? nil : trimmed)
     }
 }
 
@@ -909,9 +1307,15 @@ private struct WorkspaceIncomingCard: View {
         self.senderName = senderName
         self.onToast = onToast
 
+        let boundThread = request.threadID.flatMap { tid in model.threads.first { $0.id == tid } }
+
         var toolID = ""
         if let requestTool = request.aiTool, !requestTool.isEmpty {
             toolID = requestTool == "manual" ? "" : requestTool
+        } else if let threadTool = boundThread?.aiTool, !threadTool.isEmpty,
+                  threadTool != "manual",
+                  model.availableAITools.contains(where: { $0.id == threadTool }) {
+            toolID = threadTool
         } else if let defaultTool = model.replyDefaults.toolID,
                   model.availableAITools.contains(where: { $0.id == defaultTool }) {
             toolID = defaultTool
@@ -920,6 +1324,8 @@ private struct WorkspaceIncomingCard: View {
         let folderPath: String
         if let folder = request.folderPath, !folder.isEmpty {
             folderPath = folder
+        } else if let threadFolder = boundThread?.folderPath, !threadFolder.isEmpty {
+            folderPath = threadFolder
         } else if !request.project.isEmpty,
                   let matched = model.projects.first(where: { $0.name == request.project }) {
             folderPath = matched.path

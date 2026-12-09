@@ -28,7 +28,9 @@ enum AnswerInput: Equatable {
 enum Command: Equatable {
     case status
     case contacts
-    case ask(String, String, String, session: String?, wait: Int?)
+    case threads(contact: String?)
+    case thread(String)
+    case ask(String, String, String, session: String?, wait: Int?, thread: String? = nil, title: String? = nil)
     case get(String, wait: Int?)
     case cancel(String)
     case incoming
@@ -41,7 +43,9 @@ struct Arguments {
     static let usage = """
         Usage: collab [--data-dir DIR] COMMAND
           status | contacts | incoming | outgoing
-          ask <contact> <project> "<question>" [--session ID] [--wait SEC]
+          threads [--contact NAME]
+          thread <thread-id>
+          ask <contact> <project> "<question>" [--thread ID] [--title TEXT] [--session ID] [--wait SEC]
           get <request-id> [--wait SEC]
           cancel <request-id>
           reply <request-id> (--answer "<md>" | --answer-file PATH) [--source path:a-b]...
@@ -74,7 +78,7 @@ struct Arguments {
             switch word {
             case "--json":
                 options[word] = []
-            case "--data-dir", "--session", "--wait", "--answer", "--answer-file", "--source":
+            case "--data-dir", "--session", "--wait", "--answer", "--answer-file", "--source", "--thread", "--title", "--contact":
                 guard let value = iterator.next(), !value.hasPrefix("--") else {
                     throw CLIError.usage("Missing value for \(word).")
                 }
@@ -109,11 +113,22 @@ struct Arguments {
         case ("contacts", 0):
             command = .contacts
             allowed = []
+        case ("threads", 0):
+            let contact = options["--contact"]?.first
+            guard contact != "" else { throw CLIError.usage("The contact filter must be nonempty.") }
+            command = .threads(contact: contact)
+            allowed = ["--contact"]
+        case ("thread", 1):
+            command = .thread(operands[0])
+            allowed = []
         case ("ask", 3):
             let session = options["--session"]?.first
             guard session != "" else { throw CLIError.usage("The session ID must be nonempty.") }
-            command = .ask(operands[0], operands[1], operands[2], session: session, wait: wait)
-            allowed = ["--session", "--wait"]
+            let thread = options["--thread"]?.first
+            guard thread != "" else { throw CLIError.usage("The thread ID must be nonempty.") }
+            let title = options["--title"]?.first
+            command = .ask(operands[0], operands[1], operands[2], session: session, wait: wait, thread: thread, title: title)
+            allowed = ["--session", "--wait", "--thread", "--title"]
         case ("get", 1):
             command = .get(operands[0], wait: wait)
             allowed = ["--wait"]

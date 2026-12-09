@@ -124,11 +124,15 @@ public struct MenuBarRoot: View {
 
             ForEach(waitingFriends) { contact in
                 Button {
-                    model.pendingSelection = .friend(contact.id)
+                    if let urgent = model.preferredThread(for: contact.id) {
+                        model.pendingSelection = .thread(contactID: contact.id, threadID: urgent.id)
+                    } else {
+                        model.pendingSelection = .friend(contact.id)
+                    }
                     model.actions.openMainWindow()
                 } label: {
                     HStack {
-                        Text("\(contact.name) · \(summary(contact.id))")
+                        Text("\(contact.displayName) · \(summary(contact.id))")
                             .font(.callout)
                             .lineLimit(1)
                         Spacer(minLength: 4)

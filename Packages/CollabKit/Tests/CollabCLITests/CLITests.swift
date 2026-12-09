@@ -11,6 +11,10 @@ import Testing
         #expect(try Arguments(["contacts", "--json"]).json)
         #expect(try Arguments(["ask", "Sam", "demo", "Why?", "--wait", "120", "--session", "one"]).command
             == .ask("Sam", "demo", "Why?", session: "one", wait: 120))
+        #expect(try Arguments(["ask", "Sam", "demo", "Why?", "--thread", "t-1", "--title", "Auth topic"]).command
+            == .ask("Sam", "demo", "Why?", session: nil, wait: nil, thread: "t-1", title: "Auth topic"))
+        #expect(try Arguments(["threads", "--contact", "Sam", "--json"]).command == .threads(contact: "Sam"))
+        #expect(try Arguments(["thread", "t-1"]).command == .thread("t-1"))
         #expect(try Arguments(["get", "r1"]).command == .get("r1", wait: nil))
         #expect(try Arguments(["get", "r1", "--wait", "0"]).command == .get("r1", wait: 0))
         #expect(try Arguments(["cancel", "r1"]).command == .cancel("r1"))
@@ -148,7 +152,8 @@ import Testing
 
     @Test func toolSchemas() {
         let required: [String: [Value]] = [
-            "list_contacts": [], "ask": ["contact", "project", "question"], "get_reply": ["request_id"],
+            "list_contacts": [], "list_threads": [], "get_thread": ["thread_id"],
+            "ask": ["contact", "project", "question"], "get_reply": ["request_id"],
             "cancel": ["request_id"], "list_outgoing": [], "list_incoming": [], "reply": ["request_id", "answer", "sources"]
         ]
         #expect(CollabMCP.tools.count == required.count)
@@ -160,8 +165,10 @@ import Testing
     @Test func toolHandlers() async throws {
         let client = stub { request in
             switch request.url?.relativePath {
-            case "/contacts", "/incoming":
+            case "/contacts", "/incoming", "/threads":
                 return "[]"
+            case "/threads/t-1":
+                return Self.threadDetailJSON
             case "/outgoing":
                 return "[\(Self.requestJSON)]"
             case "/ask":
@@ -170,6 +177,7 @@ import Testing
                 #expect(body.contact == "Sam")
                 #expect(body.project == "demo")
                 #expect(body.question == "Why?")
+                #expect(body.threadId != nil && !body.threadId!.isEmpty)
                 return Self.requestJSON
             case "/requests/r1":
                 #expect(request.url?.query == "wait=60")
@@ -189,12 +197,16 @@ import Testing
         let mcp = CollabMCP(sessionID: "mcp-test") { client }
         let cases: [(String, [String: Value], Value)] = [
             ("list_contacts", [:], []),
-            ("ask", ["contact": "Sam", "project": "demo", "question": "Why?"], ["request_id": "r1", "status": "sent"]),
-            ("get_reply", ["request_id": "r1"], ["status": "sent", "answer": "yes", "sources": ["a.swift:1-2"]]),
+            ("list_threads", ["contact": "Sam", "limit": 5], []),
+            ("get_thread", ["thread_id": "t-1"], try JSONDecoder().decode(Value.self, from: Data(Self.threadDetailJSON.utf8))),
+            ("ask", ["contact": "Sam", "project": "demo", "question": "Why?", "thread_id": "t-1"],
+             ["request_id": "r1", "status": "sent", "thread_id": "t-1"]),
+            ("get_reply", ["request_id": "r1"],
+             ["status": "sent", "thread_id": "t-1", "answer": "yes", "sources": ["a.swift:1-2"]]),
             ("cancel", ["request_id": "r1"], ["status": "sent"]),
             ("list_outgoing", ["contact": "Sam", "limit": 5], [[
                 "id": "r1", "status": "sent", "contact": "Sam", "project": "demo",
-                "question": "Why?", "answer": "yes", "sources": ["a.swift:1-2"]
+                "question": "Why?", "answer": "yes", "sources": ["a.swift:1-2"], "thread_id": "t-1"
             ]]),
             ("list_incoming", [:], []),
             ("reply", ["request_id": "r1", "answer": "yes", "sources": ["a.swift:1-2"]], ["status": "held"])
@@ -219,7 +231,8 @@ import Testing
     }
 
     private static let config = LocalAPI.LocalConfig(port: 12345, token: "fixture-token")
-    private static let requestJSON = #"{"id":"r1","status":"sent","contact":"Sam","project":"demo","question":"Why?","answer":"yes","sources":["a.swift:1-2"]}"#
+    private static let requestJSON = #"{"id":"r1","status":"sent","contact":"Sam","project":"demo","question":"Why?","answer":"yes","sources":["a.swift:1-2"],"thread_id":"t-1"}"#
+    private static let threadDetailJSON = #"{"thread":{"id":"t-1","contact":"Sam","contact_id":"c1","title":"Why?","project":"demo","status":"active","has_ai_session":true,"message_count":1,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},"messages":[{"id":"r1","direction":"out","project":"demo","question":"Why?","status":"sent","answer":"yes","sources":["a.swift:1-2"],"created_at":"2026-01-01T00:00:00Z"}]}"#
 
     private func stub(status: Int = 200, response: @escaping @Sendable (URLRequest) throws -> String) -> LocalClient {
         LocalClient(config: Self.config) { request in

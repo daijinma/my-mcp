@@ -512,3 +512,63 @@ func sessionHoldsUnsafeDrafts(_ item: (String, [DraftFlag])) async throws {
     )
     #expect(sent.status == .sent)
 }
+
+@Test func parallelThreadsIsolateHistoryAndBindSessions() async throws {
+    let f = try await Fixture()
+    let threadA = try await f.core.createThread(contactID: f.peer.id, title: "Topic A", project: f.project.name, id: "thread-a")
+    let threadB = try await f.core.createThread(contactID: f.peer.id, title: "Topic B", project: f.project.name, id: "thread-b")
+
+    let a1 = try await f.core.receive(contactID: f.peer.id, sessionID: "s1", project: f.project.name,
+                                      question: "A1?", threadID: threadA.id)
+    _ = try await f.core.decide(requestID: a1.id, .allowAlways, channel: .gui, folderPath: "/repo-a", aiTool: "claude")
+    _ = try await f.core.answer(requestID: a1.id, body: "Answer A1", sources: [], author: .executor)
+    try await f.core.updateThreadSession(threadID: threadA.id, folderPath: "/repo-a", aiTool: "claude",
+                                         aiSessionID: "sess-a-1", syncedAt: a1.createdAt)
+
+    f.clock.advance(2)
+    let b1 = try await f.core.receive(contactID: f.peer.id, sessionID: "s2", project: f.project.name,
+                                      question: "B1?", threadID: threadB.id)
+    // Thread B must NOT see Thread A's history.
+    #expect(try await f.core.history(contactID: f.peer.id, before: b1.id).isEmpty)
+    _ = try await f.core.answer(requestID: b1.id, body: "Answer B1", sources: [], author: .executor)
+
+    f.clock.advance(2)
+    // Manual human reply in Thread A after `aiSessionSyncedAt` should appear in delta history.
+    let aHuman = try await f.core.receive(contactID: f.peer.id, sessionID: "s3", project: f.project.name,
+                                          question: "A-human?", threadID: threadA.id)
+    _ = try await f.core.answer(requestID: aHuman.id, body: "Human reply", sources: [], author: .owner)
+
+    f.clock.advance(2)
+    let a2 = try await f.core.receive(contactID: f.peer.id, sessionID: "s4", project: f.project.name,
+                                      question: "A2?", threadID: threadA.id)
+    let fullHistoryA = try await f.core.history(contactID: f.peer.id, before: a2.id)
+    #expect(fullHistoryA.map(\.question) == ["A1?", "A-human?"])
+    let deltaA = try await f.core.history(contactID: f.peer.id, before: a2.id, after: a1.createdAt)
+    #expect(deltaA == [LocalAPI.HistoryItem(question: "A-human?", answer: "Human reply")])
+
+    // Reassigning tool on a processing request resets the thread's bound native AI session.
+    #expect(try await f.core.thread(threadA.id).aiSessionID == "sess-a-1")
+    _ = try await f.core.reassignProcessing(requestID: a2.id, folderPath: "/repo-a", aiTool: "codex")
+    let updatedA = try await f.core.thread(threadA.id)
+    #expect(updatedA.aiTool == "codex")
+    #expect(updatedA.aiSessionID == nil)
+
+    // Rename and archive work as expected.
+    _ = try await f.core.renameThread(threadB.id, title: "Renamed B")
+    #expect(try await f.core.thread(threadB.id).title == "Renamed B")
+    try await f.core.archiveThread(threadB.id)
+    #expect(try await f.core.threads(contactID: f.peer.id).map(\.id) == [threadA.id])
+}
+
+@Test func contactAliasOverridesDisplayNameAndCanBeCleared() async throws {
+    let f = try await Fixture()
+    #expect(f.peer.displayName == "Peer")
+    let remarked = try await f.core.setContactAlias(f.peer.id, alias: "  支付组老林 \n忽略第二行 ")
+    #expect(remarked.alias == "支付组老林")
+    #expect(remarked.displayName == "支付组老林")
+    #expect(try await f.core.contacts().first(where: { $0.id == f.peer.id })?.displayName == "支付组老林")
+
+    let cleared = try await f.core.setContactAlias(f.peer.id, alias: "   ")
+    #expect(cleared.alias == nil)
+    #expect(cleared.displayName == "Peer")
+}

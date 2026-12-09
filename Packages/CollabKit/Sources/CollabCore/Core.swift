@@ -64,7 +64,8 @@ public actor Core {
     /// open non-terminal requests per contact (rateLimited). Then Policy.evaluate → processing (grant touched) or
     /// awaitingApproval. A session over its hourly rate limit gets awaitingApproval instead of auto.
     public func receive(contactID: String, sessionID: String, project: String, question: String,
-                        clientRequestID: String? = nil, newTopic: Bool = false) throws -> Request {
+                        clientRequestID: String? = nil, newTopic: Bool = false,
+                        threadID: String? = nil, threadTitle: String? = nil) throws -> Request {
         let now = clock()
         return try store.db.write { db in
             guard try Contact.fetchOne(db, key: contactID)?.status == .active else { throw CollabError.notPaired }
@@ -82,11 +83,15 @@ public actor Core {
                 .filter(Self.nonTerminal).fetchCount(db)
             guard open < config.maxOpenRequestsPerContact else { throw CollabError.rateLimited }
 
+            if newTopic { try setTopicStart(db, contactID: contactID, at: now, announce: false) }
+            let thread = try resolveThread(
+                db, contactID: contactID, requestedThreadID: threadID, title: threadTitle,
+                project: project, question: question, forceNew: newTopic && threadID == nil, at: now
+            )
             var request = Request(id: ulid(at: now), direction: .incoming, contactID: contactID, sessionID: sessionID,
                                   project: project, question: question, status: .received, createdAt: now,
                                   expiresAt: now + config.approvalTTL, clientRequestID: clientRequestID,
-                                  newTopic: newTopic ? true : nil)
-            if newTopic { try setTopicStart(db, contactID: contactID, at: now, announce: false) }
+                                  newTopic: newTopic ? true : nil, threadID: thread.id)
             let grants = try Grant
                 .filter(Column("contact_id") == contactID && Column("revoked_at") == nil)
                 .order(Column("created_at").desc, Column("rowid").desc)
@@ -101,9 +106,13 @@ public actor Core {
                 request.grantID = grantID
                 if let grantFolder = grant.folderPath, !grantFolder.isEmpty {
                     request.folderPath = grantFolder
+                } else if let threadFolder = thread.folderPath, !threadFolder.isEmpty {
+                    request.folderPath = threadFolder
                 }
                 if let grantTool = grant.aiTool, !grantTool.isEmpty {
                     request.aiTool = grantTool
+                } else if let threadTool = thread.aiTool, !threadTool.isEmpty {
+                    request.aiTool = threadTool
                 }
                 event = .grantMatched
             }
@@ -198,6 +207,23 @@ public actor Core {
                 request.grantID = grant.id
                 if let normalizedFolder { request.folderPath = normalizedFolder }
                 if let normalizedTool { request.aiTool = normalizedTool }
+                if let tid = request.threadID, var thread = try ConversationThread.fetchOne(db, key: tid) {
+                    var resetSession = false
+                    if let normalizedFolder, thread.folderPath != normalizedFolder {
+                        if thread.folderPath != nil { resetSession = true }
+                        thread.folderPath = normalizedFolder
+                    }
+                    if let normalizedTool, normalizedTool != "manual", thread.aiTool != normalizedTool {
+                        if thread.aiTool != nil { resetSession = true }
+                        thread.aiTool = normalizedTool
+                    }
+                    if resetSession {
+                        thread.aiSessionID = nil
+                        thread.aiSessionSyncedAt = nil
+                    }
+                    thread.updatedAt = max(thread.updatedAt, now)
+                    try thread.update(db)
+                }
             }
             try request.update(db)
             try Approval(id: ulid(at: now), requestID: requestID, stage: .process, decision: decision.rawValue,
@@ -344,6 +370,20 @@ public actor Core {
                 if let folder = request.folderPath, !folder.isEmpty { grant.folderPath = folder }
                 if let tool = request.aiTool, !tool.isEmpty { grant.aiTool = tool }
                 try grant.update(db)
+            }
+            if let tid = request.threadID, var thread = try ConversationThread.fetchOne(db, key: tid) {
+                if let folder = request.folderPath, !folder.isEmpty, thread.folderPath != folder {
+                    thread.folderPath = folder
+                    thread.aiSessionID = nil
+                    thread.aiSessionSyncedAt = nil
+                }
+                if let tool = request.aiTool, !tool.isEmpty, tool != "manual", thread.aiTool != tool {
+                    thread.aiTool = tool
+                    thread.aiSessionID = nil
+                    thread.aiSessionSyncedAt = nil
+                }
+                thread.updatedAt = max(thread.updatedAt, now)
+                try thread.update(db)
             }
             try audit(db, at: now, actor: "owner", requestID: requestID, kind: "reassigned", detail: [
                 "folderPath": request.folderPath ?? "",

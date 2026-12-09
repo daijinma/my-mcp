@@ -30,13 +30,51 @@ public extension InboxModel {
         }
     }
 
-    /// Unified timeline (both incoming and outgoing) for one friend, oldest first (chat style).
-    func timeline(for contactID: String) -> [Request] {
-        (incoming.filter { $0.contactID == contactID } + outgoing.filter { $0.contactID == contactID })
+    /// Active threads for one friend, most recently updated first.
+    func threads(for contactID: String) -> [ConversationThread] {
+        threads
+            .filter { $0.contactID == contactID && $0.status == .active }
             .sorted { lhs, rhs in
-                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
-                return lhs.id < rhs.id
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+                return lhs.id > rhs.id
             }
+    }
+
+    /// Best thread to land on when opening a friend (prioritizing waiting/unread, else most recent).
+    func preferredThread(for contactID: String) -> ConversationThread? {
+        let list = threads(for: contactID)
+        if let urgent = list.first(where: { waitingCount(contactID: contactID, threadID: $0.id) > 0 }) {
+            return urgent
+        }
+        if let unread = list.first(where: { unreadCount(contactID: contactID, threadID: $0.id) > 0 }) {
+            return unread
+        }
+        return list.first
+    }
+
+    func threadTitle(_ thread: ConversationThread) -> String {
+        if !thread.title.isEmpty { return thread.title }
+        if let first = timeline(for: thread.contactID, threadID: thread.id).first {
+            let line = first.question.trimmingCharacters(in: .whitespacesAndNewlines)
+                .components(separatedBy: .newlines).first ?? ""
+            if !line.isEmpty { return String(line.prefix(24)) }
+        }
+        return "新话题"
+    }
+
+    /// Unified timeline (both incoming and outgoing) for one friend, optionally scoped to a specific thread, oldest first.
+    func timeline(for contactID: String, threadID: String? = nil) -> [Request] {
+        let all = incoming.filter { $0.contactID == contactID } + outgoing.filter { $0.contactID == contactID }
+        let scoped = if let threadID {
+            all.filter { $0.threadID == threadID }
+        } else {
+            all
+        }
+        return scoped.sorted { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+            return lhs.id < rhs.id
+        }
     }
 
     /// Count of locally detected AI clients that already have `collab` MCP installed.
@@ -183,6 +221,42 @@ public extension InboxModel {
             )
         ]
 
+        // Persistent conversation threads across friends
+        model.threads = [
+            ConversationThread(
+                id: "t-linxi-refund",
+                contactID: "c-linxi",
+                title: "退款幂等性与账单告警",
+                project: "billing-service",
+                folderPath: "/Users/liming/workspace/company/billing-service",
+                aiTool: "claude",
+                aiSessionID: "9c8e1d2f-4a7b-4f12-a8c1-7d2e5f901234",
+                aiSessionSyncedAt: now.addingTimeInterval(-6 * 60),
+                createdAt: now.addingTimeInterval(-30 * 60),
+                updatedAt: now.addingTimeInterval(-2 * 60)
+            ),
+            ConversationThread(
+                id: "t-linxi-jwt",
+                contactID: "c-linxi",
+                title: "JWT 公钥轮换周期",
+                project: "auth-gateway",
+                createdAt: now.addingTimeInterval(-20 * 60),
+                updatedAt: now.addingTimeInterval(-12 * 60)
+            ),
+            ConversationThread(
+                id: "t-chenmo-webhook",
+                contactID: "c-chenmo",
+                title: "Webhook 签名与库存回滚",
+                project: "billing-service",
+                folderPath: "/Users/liming/workspace/company/billing-service",
+                aiTool: "codex",
+                aiSessionID: "0194b8c0-2a1d-7f3c-9a10-5c8b2e4d1234",
+                aiSessionSyncedAt: now.addingTimeInterval(-4 * 60),
+                createdAt: now.addingTimeInterval(-70 * 60),
+                updatedAt: now.addingTimeInterval(-3 * 60)
+            ),
+        ]
+
         // Incoming requests across awaitingApproval / processing / held (secret flag) / sent for two friends
         model.incoming = [
             Request(
@@ -194,7 +268,8 @@ public extension InboxModel {
                 question: "退款接口在并发重试时如何保证幂等性？幂等键保存在哪个表里，TTL 是多久？",
                 status: .awaitingApproval,
                 createdAt: now.addingTimeInterval(-2 * 60),
-                expiresAt: now.addingTimeInterval(118 * 60)
+                expiresAt: now.addingTimeInterval(118 * 60),
+                threadID: "t-linxi-refund"
             ),
             Request(
                 id: "req-in-2",
@@ -206,7 +281,8 @@ public extension InboxModel {
                 status: .processing,
                 grantID: "g-session-1",
                 createdAt: now.addingTimeInterval(-6 * 60),
-                expiresAt: now.addingTimeInterval(114 * 60)
+                expiresAt: now.addingTimeInterval(114 * 60),
+                threadID: "t-linxi-refund"
             ),
             Request(
                 id: "req-in-3",
@@ -218,7 +294,8 @@ public extension InboxModel {
                 status: .sent,
                 grantID: "g-session-1",
                 createdAt: now.addingTimeInterval(-28 * 60),
-                expiresAt: now.addingTimeInterval(92 * 60)
+                expiresAt: now.addingTimeInterval(92 * 60),
+                threadID: "t-linxi-refund"
             ),
             Request(
                 id: "req-in-4",
@@ -229,7 +306,8 @@ public extension InboxModel {
                 question: "测试环境的 Webhook 签名校验密钥是在哪里加载的？本地联调需要配哪些环境变量？",
                 status: .held,
                 createdAt: now.addingTimeInterval(-4 * 60),
-                expiresAt: now.addingTimeInterval(116 * 60)
+                expiresAt: now.addingTimeInterval(116 * 60),
+                threadID: "t-chenmo-webhook"
             ),
             Request(
                 id: "req-in-5",
@@ -240,7 +318,8 @@ public extension InboxModel {
                 question: "SDK 初始化超时默认是多少秒，支持按业务线覆盖吗？",
                 status: .sent,
                 createdAt: now.addingTimeInterval(-65 * 60),
-                expiresAt: now.addingTimeInterval(55 * 60)
+                expiresAt: now.addingTimeInterval(55 * 60),
+                threadID: "t-chenmo-webhook"
             ),
         ]
 
@@ -275,7 +354,8 @@ public extension InboxModel {
                 question: "JWT 公钥轮换周期是多少，旧 key 保留多久？",
                 status: .sent,
                 createdAt: now.addingTimeInterval(-15 * 60),
-                expiresAt: now.addingTimeInterval(105 * 60)
+                expiresAt: now.addingTimeInterval(105 * 60),
+                threadID: "t-linxi-jwt"
             ),
             Request(
                 id: "req-out-2",
@@ -286,7 +366,8 @@ public extension InboxModel {
                 question: "取消订单后库存回滚是同步调用还是发异步消息？",
                 status: .processing,
                 createdAt: now.addingTimeInterval(-3 * 60),
-                expiresAt: now.addingTimeInterval(117 * 60)
+                expiresAt: now.addingTimeInterval(117 * 60),
+                threadID: "t-chenmo-webhook"
             ),
         ]
 
@@ -399,9 +480,66 @@ public extension InboxModel {
             }
         }
 
-        actions.ask = { [weak self] contactID, project, question in
+        actions.setContactAlias = { [weak self] contactID, alias in
+            guard let self, let idx = self.contacts.firstIndex(where: { $0.id == contactID }) else { return }
+            let trimmed = alias?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            self.contacts[idx].alias = trimmed.isEmpty ? nil : trimmed
+        }
+
+        actions.createThread = { [weak self] contactID, title, project in
+            let id = "t-\(UUID().uuidString.prefix(8).lowercased())"
+            let now = Date()
+            self?.threads.insert(
+                ConversationThread(id: id, contactID: contactID, title: title, project: project, createdAt: now, updatedAt: now),
+                at: 0
+            )
+            self?.pendingSelection = .thread(contactID: contactID, threadID: id)
+            return id
+        }
+
+        actions.startNewTopic = { [weak self] contactID in
+            _ = self?.actions.createThread(contactID, "", "")
+        }
+
+        actions.renameThread = { [weak self] threadID, title in
+            guard let self, let idx = self.threads.firstIndex(where: { $0.id == threadID }) else { return }
+            self.threads[idx].title = title
+        }
+
+        actions.resetThreadSession = { [weak self] threadID in
+            guard let self, let idx = self.threads.firstIndex(where: { $0.id == threadID }) else { return }
+            self.threads[idx].aiSessionID = nil
+            self.threads[idx].aiSessionSyncedAt = nil
+        }
+
+        actions.archiveThread = { [weak self] threadID in
+            guard let self, let idx = self.threads.firstIndex(where: { $0.id == threadID }) else { return }
+            self.threads[idx].status = .archived
+        }
+
+        actions.markThreadRead = { [weak self] contactID, threadID in
+            guard let self else { return }
+            let ids = self.outgoing.filter { $0.contactID == contactID && $0.threadID == threadID }.map(\.id)
+            self.unreadReplies.subtract(ids)
+        }
+
+        actions.askInThread = { [weak self] contactID, threadID, project, question in
             guard let self else { return }
             let now = Date()
+            let resolvedThreadID: String
+            if let threadID, let idx = self.threads.firstIndex(where: { $0.id == threadID }) {
+                resolvedThreadID = threadID
+                if self.threads[idx].title.isEmpty { self.threads[idx].title = String(question.prefix(24)) }
+                self.threads[idx].updatedAt = now
+            } else {
+                let id = threadID ?? "t-\(UUID().uuidString.prefix(8).lowercased())"
+                resolvedThreadID = id
+                self.threads.insert(
+                    ConversationThread(id: id, contactID: contactID, title: String(question.prefix(24)), project: project, createdAt: now, updatedAt: now),
+                    at: 0
+                )
+                self.pendingSelection = .thread(contactID: contactID, threadID: id)
+            }
             self.outgoing.insert(
                 Request(
                     id: "req-out-\(UUID().uuidString.prefix(6))",
@@ -412,10 +550,15 @@ public extension InboxModel {
                     question: question,
                     status: .awaitingApproval,
                     createdAt: now,
-                    expiresAt: now.addingTimeInterval(24 * 3600)
+                    expiresAt: now.addingTimeInterval(24 * 3600),
+                    threadID: resolvedThreadID
                 ),
                 at: 0
             )
+        }
+
+        actions.ask = { [weak self] contactID, project, question in
+            self?.actions.askInThread(contactID, self?.preferredThread(for: contactID)?.id, project, question)
         }
 
         actions.setReplyDefaults = { [weak self] defaults in

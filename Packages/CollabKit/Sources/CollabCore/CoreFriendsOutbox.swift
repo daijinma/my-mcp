@@ -117,17 +117,42 @@ extension Core {
         }
     }
 
+    /// Owner sets or clears a local remark (nickname) for a friend. Empty / nil restores the peer's original name.
+    @discardableResult
+    public func setContactAlias(_ contactID: String, alias: String?) throws -> Contact {
+        let now = clock()
+        return try store.db.write { db in
+            guard var contact = try Contact.fetchOne(db, key: contactID) else { throw CollabError.notFound }
+            let cleaned = (alias?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .components(separatedBy: .newlines).first ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            contact.alias = cleaned.isEmpty ? nil : String(cleaned.prefix(40))
+            try contact.update(db)
+            try audit(db, at: now, actor: "owner", kind: "contactAliasUpdated",
+                      detail: ["contactID": contactID, "alias": contact.alias ?? ""])
+            return contact
+        }
+    }
+
     // MARK: Outgoing (I ask a friend)
 
     /// status .queued, expiresAt = now + CoreConfig.outgoingTTL. Contact must be active (notPaired).
-    public func createOutgoing(contactID: String, sessionID: String, project: String, question: String) throws -> Request {
+    public func createOutgoing(contactID: String, sessionID: String, project: String, question: String,
+                               threadID: String? = nil, threadTitle: String? = nil) throws -> Request {
         try store.db.write { db in
             guard try Contact.fetchOne(db, key: contactID)?.status == .active else { throw CollabError.notPaired }
             guard question.utf8.count <= config.maxQuestionBytes else { throw CollabError.payloadTooLarge }
             let now = clock()
+            let announcedNewTopic = try Bool.fetchOne(db, sql: "SELECT announce FROM topics WHERE contact_id = ?", arguments: [contactID]) == true
+            let thread = try resolveThread(
+                db, contactID: contactID, requestedThreadID: threadID, title: threadTitle,
+                project: project, question: question, forceNew: false, at: now
+            )
             var request = Request(id: ulid(at: now), direction: .outgoing, contactID: contactID, sessionID: sessionID,
-                                  project: project, question: question, status: .queued, createdAt: now, expiresAt: now + CoreConfig.outgoingTTL)
-            if try Bool.fetchOne(db, sql: "SELECT announce FROM topics WHERE contact_id = ?", arguments: [contactID]) == true {
+                                  project: project, question: question, status: .queued, createdAt: now,
+                                  expiresAt: now + CoreConfig.outgoingTTL, threadID: thread.id)
+            if announcedNewTopic {
                 request.newTopic = true
                 try db.execute(sql: "UPDATE topics SET announce = 0 WHERE contact_id = ?", arguments: [contactID])
             }
@@ -203,17 +228,113 @@ private func issueToken(_ db: Database, contactID: String) throws -> String {
 }
 
 extension Core {
-    /// "新话题" with this friend: later answers no longer see earlier exchanges, and my next ask tells the friend
-    /// so their side starts fresh too.
+    // MARK: Persistent Conversation Threads (v1.4)
+
+    /// Creates a new persistent consultation thread with a friend under a fixed `id` shared across both peers.
+    @discardableResult
+    public func createThread(contactID: String, title: String = "", project: String = "", id: String? = nil) throws -> ConversationThread {
+        let now = clock()
+        return try store.db.write { db in
+            guard try Contact.fetchOne(db, key: contactID)?.status == .active else { throw CollabError.notPaired }
+            let threadID = (id?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? UUID().uuidString.lowercased()
+            let cleanTitle = Self.normalizeTitle(title)
+            let thread = ConversationThread(
+                id: threadID, contactID: contactID, title: cleanTitle, project: project,
+                status: .active, createdAt: now, updatedAt: now
+            )
+            try thread.insert(db)
+            try audit(db, at: now, actor: "owner", kind: "threadCreated",
+                      detail: ["contactID": contactID, "threadID": thread.id])
+            return thread
+        }
+    }
+
+    public func threads(contactID: String? = nil, includeArchived: Bool = false) throws -> [ConversationThread] {
+        try store.db.read { db in
+            var query = ConversationThread.order(Column("updated_at").desc, Column("rowid").desc)
+            if let contactID { query = query.filter(Column("contact_id") == contactID) }
+            if !includeArchived { query = query.filter(Column("status") == ThreadStatus.active.rawValue) }
+            return try query.fetchAll(db)
+        }
+    }
+
+    public func thread(_ id: String) throws -> ConversationThread {
+        try store.db.read { db in
+            guard let found = try ConversationThread.fetchOne(db, key: id) else { throw CollabError.notFound }
+            return found
+        }
+    }
+
+    public func renameThread(_ id: String, title: String) throws -> ConversationThread {
+        let now = clock()
+        return try store.db.write { db in
+            guard var thread = try ConversationThread.fetchOne(db, key: id) else { throw CollabError.notFound }
+            thread.title = Self.normalizeTitle(title)
+            thread.updatedAt = max(thread.updatedAt, now)
+            try thread.update(db)
+            try audit(db, at: now, actor: "owner", kind: "threadRenamed",
+                      detail: ["threadID": id, "title": thread.title])
+            return thread
+        }
+    }
+
+    /// Binds or updates the native local AI CLI session for a thread after a successful turn.
+    public func updateThreadSession(threadID: String, folderPath: String?, aiTool: String?,
+                                    aiSessionID: String?, syncedAt: Date?) throws {
+        let now = clock()
+        try store.db.write { db in
+            guard var thread = try ConversationThread.fetchOne(db, key: threadID) else { return }
+            if let folderPath, !folderPath.isEmpty { thread.folderPath = folderPath }
+            if let aiTool, !aiTool.isEmpty { thread.aiTool = aiTool }
+            thread.aiSessionID = aiSessionID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? aiSessionID : nil
+            thread.aiSessionSyncedAt = thread.aiSessionID == nil ? nil : syncedAt
+            thread.updatedAt = max(thread.updatedAt, now)
+            try thread.update(db)
+            try audit(db, at: now, actor: "executor", kind: "threadSessionUpdated",
+                      detail: ["threadID": threadID, "aiTool": thread.aiTool ?? "", "hasSession": thread.aiSessionID != nil ? "1" : "0"])
+        }
+    }
+
+    /// Clears the bound local AI CLI session so the next turn starts a fresh CLI session seeded with thread history.
+    public func resetThreadSession(_ id: String) throws {
+        let now = clock()
+        try store.db.write { db in
+            guard var thread = try ConversationThread.fetchOne(db, key: id) else { throw CollabError.notFound }
+            thread.aiSessionID = nil
+            thread.aiSessionSyncedAt = nil
+            try thread.update(db)
+            try audit(db, at: now, actor: "owner", kind: "threadSessionReset", detail: ["threadID": id])
+        }
+    }
+
+    public func archiveThread(_ id: String, archived: Bool = true) throws {
+        let now = clock()
+        try store.db.write { db in
+            guard var thread = try ConversationThread.fetchOne(db, key: id) else { throw CollabError.notFound }
+            thread.status = archived ? .archived : .active
+            try thread.update(db)
+            try audit(db, at: now, actor: "owner", kind: archived ? "threadArchived" : "threadUnarchived",
+                      detail: ["threadID": id])
+        }
+    }
+
+    /// "新话题" with this friend: creates a new thread and marks `topics` so older peers also start fresh on the next ask.
     public func startNewTopic(contactID: String) throws {
         let now = clock()
         try store.db.write { db in
             try setTopicStart(db, contactID: contactID, at: now, announce: true)
-            try audit(db, at: now, actor: "owner", kind: "topicStarted", detail: ["contactID": contactID])
+            let thread = ConversationThread(
+                id: UUID().uuidString.lowercased(), contactID: contactID, title: "", project: "",
+                status: .active, createdAt: now, updatedAt: now
+            )
+            try thread.insert(db)
+            try audit(db, at: now, actor: "owner", kind: "topicStarted",
+                      detail: ["contactID": contactID, "threadID": thread.id])
         }
     }
 
-    /// Topic boundary per friend (contact ID → start), for the conversation divider.
+    /// Topic boundary per friend (contact ID → start), for backward compatibility.
     public func topicStarts() throws -> [String: Date] {
         try store.db.read { db in
             try Dictionary(uniqueKeysWithValues: Row.fetchAll(db, sql: "SELECT contact_id, started_at FROM topics").map {
@@ -229,13 +350,75 @@ extension Core {
             """, arguments: [contactID, date.timeIntervalSinceReferenceDate, announce])
     }
 
-    /// The conversation with this friend before `requestID`: answered exchanges in both directions, any project,
-    /// since the current topic started; oldest first, at most `limit`. Gives the answering AI the context so far.
-    public func history(contactID: String, before requestID: String, limit: Int = 10) throws -> [LocalAPI.HistoryItem] {
+    func resolveThread(_ db: Database, contactID: String, requestedThreadID: String?, title: String?,
+                       project: String, question: String, forceNew: Bool, at now: Date) throws -> ConversationThread {
+        let requested = requestedThreadID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let derivedTitle = Self.deriveTitle(explicit: title, question: question)
+        if let tid = requested, !tid.isEmpty {
+            if var existing = try ConversationThread.fetchOne(db, key: tid), existing.contactID == contactID {
+                if existing.title.isEmpty && !derivedTitle.isEmpty { existing.title = derivedTitle }
+                if existing.project.isEmpty && !project.isEmpty { existing.project = project }
+                if existing.status == .archived { existing.status = .active }
+                existing.updatedAt = max(existing.updatedAt, now)
+                try existing.update(db)
+                return existing
+            }
+            let created = ConversationThread(
+                id: tid, contactID: contactID, title: derivedTitle, project: project,
+                status: .active, createdAt: now, updatedAt: now
+            )
+            try created.insert(db)
+            return created
+        }
+
+        if !forceNew,
+           var latest = try ConversationThread
+            .filter(Column("contact_id") == contactID && Column("status") == ThreadStatus.active.rawValue)
+            .order(Column("updated_at").desc, Column("rowid").desc)
+            .fetchOne(db) {
+            if latest.title.isEmpty && !derivedTitle.isEmpty { latest.title = derivedTitle }
+            if latest.project.isEmpty && !project.isEmpty { latest.project = project }
+            latest.updatedAt = max(latest.updatedAt, now)
+            try latest.update(db)
+            return latest
+        }
+
+        let created = ConversationThread(
+            id: UUID().uuidString.lowercased(), contactID: contactID, title: derivedTitle, project: project,
+            status: .active, createdAt: now, updatedAt: now
+        )
+        try created.insert(db)
+        return created
+    }
+
+    private static func normalizeTitle(_ raw: String) -> String {
+        let singleLine = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .newlines).first ?? ""
+        return String(singleLine.prefix(40))
+    }
+
+    private static func deriveTitle(explicit: String?, question: String) -> String {
+        if let explicit {
+            let clean = normalizeTitle(explicit)
+            if !clean.isEmpty { return clean }
+        }
+        let firstLine = question.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .newlines).first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
+        return String(firstLine.prefix(28))
+    }
+
+    /// Answered exchanges in the same conversation thread before `requestID`; oldest first, at most `limit`.
+    /// When `after` is supplied, only returns exchanges created strictly after `after` (delta since last AI session sync).
+    public func history(contactID: String, before requestID: String, limit: Int = 20, after: Date? = nil) throws -> [LocalAPI.HistoryItem] {
         let current = try request(requestID)
         let start = try topicStarts()[contactID] ?? .distantPast
         let earlier = try requests(direction: nil, status: .sent).filter { r in
-            r.contactID == contactID && r.id != requestID && r.createdAt >= start && r.createdAt <= current.createdAt
+            guard r.contactID == contactID, r.id != requestID, r.createdAt <= current.createdAt else { return false }
+            if let after, r.createdAt <= after { return false }
+            if let tid = current.threadID {
+                return r.threadID == tid
+            }
+            return r.threadID == nil && r.createdAt >= start
         }.prefix(limit)   // requests() is newest first
         return try earlier.reversed().compactMap { r in
             try outgoingReply(r.id).map {

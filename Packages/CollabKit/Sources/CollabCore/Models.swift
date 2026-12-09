@@ -118,6 +118,41 @@ public enum CollabError: Error, Codable, Equatable, Sendable {
 
 public enum Direction: String, Codable, Sendable { case incoming = "in", outgoing = "out" }
 
+public enum ThreadStatus: String, Codable, Sendable { case active, archived }
+
+/// A persistent, bidirectional consultation topic shared between two friends under a fixed `id` (`thread_id`).
+/// Each peer binds its own local AI tool, folder, and native CLI session ID (`aiSessionID`) to this thread.
+public struct ConversationThread: Codable, Equatable, Identifiable, Sendable {
+    public var id: String               // Shared thread ID across both peers
+    public var contactID: String
+    public var title: String
+    public var project: String
+    public var folderPath: String?
+    public var aiTool: String?
+    public var aiSessionID: String?
+    public var aiSessionSyncedAt: Date?
+    public var status: ThreadStatus
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(id: String, contactID: String, title: String = "", project: String = "",
+                folderPath: String? = nil, aiTool: String? = nil, aiSessionID: String? = nil,
+                aiSessionSyncedAt: Date? = nil, status: ThreadStatus = .active,
+                createdAt: Date, updatedAt: Date? = nil) {
+        self.id = id
+        self.contactID = contactID
+        self.title = title
+        self.project = project
+        self.folderPath = folderPath
+        self.aiTool = aiTool
+        self.aiSessionID = aiSessionID
+        self.aiSessionSyncedAt = aiSessionSyncedAt
+        self.status = status
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+    }
+}
+
 public struct DirectoryEntry: Codable, Equatable, Sendable {
     public var name: String
     public var description: String
@@ -135,10 +170,18 @@ public struct Contact: Codable, Equatable, Identifiable, Sendable {
     public var status: ContactStatus
     public var directory: [DirectoryEntry]
     public var lastSeenAt: Date?
+    public var alias: String?          // Owner-set local remark / nickname (overrides `name` in UI & MCP)
+
+    /// Display name shown everywhere: local remark (`alias`) if set, otherwise the peer's advertised `name`.
+    public var displayName: String {
+        let trimmed = alias?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? name : trimmed
+    }
+
     public init(id: String, nodeID: String, name: String, address: String, status: ContactStatus,
-                directory: [DirectoryEntry] = [], lastSeenAt: Date? = nil) {
+                directory: [DirectoryEntry] = [], lastSeenAt: Date? = nil, alias: String? = nil) {
         self.id = id; self.nodeID = nodeID; self.name = name; self.address = address
-        self.status = status; self.directory = directory; self.lastSeenAt = lastSeenAt
+        self.status = status; self.directory = directory; self.lastSeenAt = lastSeenAt; self.alias = alias
     }
 }
 
@@ -171,15 +214,16 @@ public struct Request: Codable, Equatable, Identifiable, Sendable {
     public var folderPath: String?      // incoming: local folder assigned by owner (overrides project lookup)
     public var aiTool: String?          // incoming: local AI tool ID chosen by owner ("manual" = no auto-reply)
     public var newTopic: Bool?          // true: this ask starts a new conversation topic with the friend
+    public var threadID: String?        // shared conversation thread ID across both peers (v1.4+)
     public init(id: String, direction: Direction, contactID: String, sessionID: String, project: String,
                 question: String, status: RequestStatus, grantID: String? = nil, createdAt: Date, expiresAt: Date,
                 clientRequestID: String? = nil, remoteID: String? = nil,
-                folderPath: String? = nil, aiTool: String? = nil, newTopic: Bool? = nil) {
+                folderPath: String? = nil, aiTool: String? = nil, newTopic: Bool? = nil, threadID: String? = nil) {
         self.id = id; self.direction = direction; self.contactID = contactID; self.sessionID = sessionID
         self.project = project; self.question = question; self.status = status; self.grantID = grantID
         self.createdAt = createdAt; self.expiresAt = expiresAt
         self.clientRequestID = clientRequestID; self.remoteID = remoteID
-        self.folderPath = folderPath; self.aiTool = aiTool; self.newTopic = newTopic
+        self.folderPath = folderPath; self.aiTool = aiTool; self.newTopic = newTopic; self.threadID = threadID
     }
 }
 

@@ -284,7 +284,8 @@ public actor NodeHost {
         return c
     }
 
-    public func ask(contactID: String, sessionID: String, project: String, question: String) async throws -> Request {
+    public func ask(contactID: String, sessionID: String, project: String, question: String,
+                    threadID: String? = nil, threadTitle: String? = nil) async throws -> Request {
         // When a specific project is requested, verify up front that the friend shares it.
         // An empty project ("") is allowed as a general message: the receiver picks the folder when replying.
         if !project.isEmpty {
@@ -295,7 +296,10 @@ public actor NodeHost {
             }
             guard peer.directory.contains(where: { $0.name == project }) else { throw CollabError.outOfScope }
         }
-        let request = try await core.createOutgoing(contactID: contactID, sessionID: sessionID, project: project, question: question)
+        let request = try await core.createOutgoing(
+            contactID: contactID, sessionID: sessionID, project: project, question: question,
+            threadID: threadID, threadTitle: threadTitle
+        )
         if isRunning { try? await sync(request.id) }
         return try await core.request(request.id)
     }

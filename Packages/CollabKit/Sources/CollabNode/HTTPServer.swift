@@ -135,23 +135,29 @@ extension NodeHost {
             guard !body.clientRequestId.isEmpty else { throw HTTPError(.badRequest) }
             var q = try await core.receive(contactID: peer.id, sessionID: body.sessionId, project: body.project,
                                            question: body.question, clientRequestID: body.clientRequestId,
-                                           newTopic: body.newTopic == true)
+                                           newTopic: body.newTopic == true,
+                                           threadID: body.threadId, threadTitle: body.threadTitle)
             if q.status == .awaitingApproval,
-               replyDefaults.allowsAutoProcess(),
-               let toolID = replyDefaults.toolID, !toolID.isEmpty, toolID != "manual",
-               command(forToolID: toolID) != nil {
-                let resolvedFolder: String?
-                if !q.project.isEmpty,
-                   let proj = try await core.projects().first(where: { $0.name == q.project && $0.exposed }) {
-                    resolvedFolder = proj.path
-                } else if let defaultFolder = replyDefaults.folderPath, !defaultFolder.isEmpty {
-                    resolvedFolder = defaultFolder
-                } else {
-                    resolvedFolder = nil
-                }
-                if let resolvedFolder {
-                    q = try await core.decide(requestID: q.id, .allowOnce, channel: .gui,
-                                              folderPath: resolvedFolder, aiTool: toolID)
+               replyDefaults.allowsAutoProcess() {
+                let boundThread: ConversationThread? = if let tid = q.threadID { try? await core.thread(tid) } else { nil }
+                let chosenTool = boundThread?.aiTool.flatMap { $0.isEmpty ? nil : $0 } ?? replyDefaults.toolID
+                if let toolID = chosenTool, !toolID.isEmpty, toolID != "manual",
+                   command(forToolID: toolID) != nil {
+                    let resolvedFolder: String?
+                    if let threadFolder = boundThread?.folderPath, !threadFolder.isEmpty {
+                        resolvedFolder = threadFolder
+                    } else if !q.project.isEmpty,
+                              let proj = try await core.projects().first(where: { $0.name == q.project && $0.exposed }) {
+                        resolvedFolder = proj.path
+                    } else if let defaultFolder = replyDefaults.folderPath, !defaultFolder.isEmpty {
+                        resolvedFolder = defaultFolder
+                    } else {
+                        resolvedFolder = nil
+                    }
+                    if let resolvedFolder {
+                        q = try await core.decide(requestID: q.id, .allowOnce, channel: .gui,
+                                                  folderPath: resolvedFolder, aiTool: toolID)
+                    }
                 }
             }
             if q.status == .processing { scheduleAutoReplies() }
@@ -186,16 +192,63 @@ extension NodeHost {
             return try json(LocalAPI.Status(name: config.name, online: isRunning, address: address, fingerprint: fingerprint, pendingApprovals: pending.count))
         case (.get, "contacts") where path.count == 1:
             return try await json(core.contacts().filter { $0.status == .active }.map {
-                LocalAPI.ContactInfo(id: $0.id, name: $0.name, lastSeenAt: $0.lastSeenAt, projects: $0.directory)
+                LocalAPI.ContactInfo(
+                    id: $0.id, name: $0.displayName, lastSeenAt: $0.lastSeenAt, projects: $0.directory,
+                    originalName: ($0.alias?.isEmpty == false && $0.displayName != $0.name) ? $0.name : nil
+                )
             })
+        case (.get, "threads") where path.count == 1:
+            let contactFilter = request.uri.queryParameters["contact"].map(String.init)
+            let contacts = try await core.contacts().filter { $0.status == .active }
+            let contactsByID = Dictionary(uniqueKeysWithValues: contacts.map { ($0.id, $0) })
+            let allThreads = try await core.threads()
+            let allRequests = try await core.requests(direction: nil, status: nil)
+            var result: [LocalAPI.ThreadInfo] = []
+            for thread in allThreads {
+                guard let peer = contactsByID[thread.contactID] else { continue }
+                if let contactFilter, !contactFilter.isEmpty,
+                   peer.id != contactFilter,
+                   peer.displayName.caseInsensitiveCompare(contactFilter) != .orderedSame,
+                   peer.name.caseInsensitiveCompare(contactFilter) != .orderedSame {
+                    continue
+                }
+                result.append(try await threadInfo(thread, contactName: peer.displayName, allRequests: allRequests))
+            }
+            return try json(result)
+        case (.get, "threads") where path.count == 2:
+            let thread = try await core.thread(path[1])
+            let peer = try await contact(thread.contactID)
+            let allRequests = try await core.requests(direction: nil, status: nil)
+            let threadReqs = allRequests
+                .filter { $0.contactID == thread.contactID && $0.threadID == thread.id }
+                .sorted { lhs, rhs in
+                    if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                    return lhs.id < rhs.id
+                }
+            var messages: [LocalAPI.ThreadMessage] = []
+            for r in threadReqs {
+                let reply = try await core.outgoingReply(r.id)
+                messages.append(.init(
+                    id: r.id, direction: r.direction, project: r.project, question: r.question,
+                    status: r.status, answer: reply?.body, sources: reply?.sources.map(\.formatted),
+                    createdAt: r.createdAt
+                ))
+            }
+            let summary = try await threadInfo(thread, contactName: peer.displayName, allRequests: allRequests)
+            return try json(LocalAPI.ThreadDetail(thread: summary, messages: messages))
         case (.post, "ask") where path.count == 1:
             let body = try LocalAPI.decoder.decode(LocalAPI.AskBody.self, from: data)
             let contacts = try await core.contacts().filter { $0.status == .active }
-            let matching = contacts.filter { $0.name.caseInsensitiveCompare(body.contact) == .orderedSame }
-            guard let peer = contacts.first(where: { $0.id == body.contact }) ?? (matching.count == 1 ? matching[0] : nil) else {
+            let matchingByDisplay = contacts.filter { $0.displayName.caseInsensitiveCompare(body.contact) == .orderedSame }
+            let matchingByName = contacts.filter { $0.name.caseInsensitiveCompare(body.contact) == .orderedSame }
+            let resolvedPeer = contacts.first(where: { $0.id == body.contact })
+                ?? (matchingByDisplay.count == 1 ? matchingByDisplay[0] : nil)
+                ?? (matchingByName.count == 1 ? matchingByName[0] : nil)
+            guard let peer = resolvedPeer else {
                 throw CollabError.notFound
             }
-            let q = try await ask(contactID: peer.id, sessionID: body.sessionId, project: body.project, question: body.question)
+            let q = try await ask(contactID: peer.id, sessionID: body.sessionId, project: body.project, question: body.question,
+                                  threadID: body.threadId, threadTitle: body.threadTitle)
             return try await json(info(q))
         case (.get, "requests") where path.count == 2:
             var q = try await core.request(path[1])
@@ -231,8 +284,10 @@ extension NodeHost {
                 }
                 guard let projectPath = resolvedPath else { continue }
                 let history = try await core.history(contactID: q.contactID, before: q.id)
-                items.append(.init(id: q.id, from: c.name, project: q.project, projectPath: projectPath, question: q.question,
-                                   history: history.isEmpty ? nil : history))
+                let threadTitle: String? = if let tid = q.threadID { try? await core.thread(tid).title } else { nil }
+                items.append(.init(id: q.id, from: c.displayName, project: q.project, projectPath: projectPath, question: q.question,
+                                   history: history.isEmpty ? nil : history,
+                                   threadId: q.threadID, threadTitle: threadTitle?.isEmpty == false ? threadTitle : nil))
             }
             return try json(items)
         case (.post, "incoming") where path.count == 3 && path.last == "reply":
@@ -248,10 +303,25 @@ extension NodeHost {
     }
 
     private func info(_ q: CollabCore.Request) async throws -> LocalAPI.RequestInfo {
-        let name = try await contact(q.contactID).name
+        let name = try await contact(q.contactID).displayName
         let reply = try await core.outgoingReply(q.id)
         return .init(id: q.id, status: q.status, contact: name, project: q.project, question: q.question,
-                     answer: reply?.body, sources: reply?.sources.map(\.formatted))
+                     answer: reply?.body, sources: reply?.sources.map(\.formatted), threadId: q.threadID)
+    }
+
+    private func threadInfo(_ thread: ConversationThread, contactName: String,
+                            allRequests: [CollabCore.Request]) async throws -> LocalAPI.ThreadInfo {
+        let matching = allRequests.filter { $0.contactID == thread.contactID && $0.threadID == thread.id }
+        let latest = matching.first // allRequests is newest first
+        let lastAnswer: String? = if let latest { try await core.outgoingReply(latest.id)?.body } else { nil }
+        return LocalAPI.ThreadInfo(
+            id: thread.id, contact: contactName, contactId: thread.contactID,
+            title: thread.title.isEmpty ? (latest.map { String($0.question.prefix(28)) } ?? "新话题") : thread.title,
+            project: thread.project, status: thread.status, aiTool: thread.aiTool,
+            hasAiSession: thread.aiSessionID != nil, messageCount: matching.count,
+            lastQuestion: latest?.question, lastAnswer: lastAnswer,
+            createdAt: thread.createdAt, updatedAt: thread.updatedAt
+        )
     }
 }
 

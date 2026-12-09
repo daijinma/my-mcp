@@ -16,8 +16,29 @@ struct CollabMCP: Sendable {
     static let tools: [Tool] = [
         tool("list_contacts", "List friends, their projects, and when they were last seen."),
         tool(
-            "ask", "Ask a teammate through MyMCP. The owner may need to approve. Call get_reply for the answer.",
-            properties: ["contact": string, "project": string, "question": string],
+            "list_threads",
+            "List ongoing persistent conversation threads with friends (each thread has a fixed thread_id shared by both sides and a dedicated AI session).",
+            properties: [
+                "contact": string,
+                "limit": ["type": "integer", "minimum": 1, "maximum": 50, "default": 20]
+            ]
+        ),
+        tool(
+            "get_thread",
+            "Read a conversation thread's metadata and full message history by thread_id so you can resume an ongoing topic in a new AI window.",
+            properties: ["thread_id": string],
+            required: ["thread_id"]
+        ),
+        tool(
+            "ask",
+            "Ask a teammate through MyMCP. Pass thread_id from a previous ask or list_threads to continue in the same fixed session on both sides; omit thread_id to start a new topic. Call get_reply for the answer.",
+            properties: [
+                "contact": string,
+                "project": string,
+                "question": string,
+                "thread_id": string,
+                "title": string
+            ],
             required: ["contact", "project", "question"]
         ),
         tool(
@@ -77,6 +98,26 @@ struct CollabMCP: Sendable {
             switch params.name {
             case "list_contacts":
                 return try await success(client().contacts().value)
+            case "list_threads":
+                var contactFilter: String?
+                if let contact = args["contact"] {
+                    guard let filter = contact.stringValue else {
+                        throw CLIError.usage("contact must be a string.")
+                    }
+                    if !filter.isEmpty { contactFilter = filter }
+                }
+                var limit = 20
+                if let value = args["limit"] {
+                    guard let n = value.intValue, (1...50).contains(n) else {
+                        throw CLIError.usage("limit must be an integer from 1 to 50.")
+                    }
+                    limit = n
+                }
+                let items = try await client().threads(contact: contactFilter).value
+                return try success(Array(items.prefix(limit)))
+            case "get_thread":
+                let id = try requiredString("thread_id", in: args)
+                return try await success(client().thread(id).value)
             case "ask":
                 let project: String
                 if let rawProject = args["project"] {
@@ -87,12 +128,30 @@ struct CollabMCP: Sendable {
                 } else {
                     project = ""
                 }
+                var threadId: String?
+                if let rawThread = args["thread_id"] {
+                    guard let str = rawThread.stringValue else {
+                        throw CLIError.usage("thread_id must be a string.")
+                    }
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { threadId = trimmed }
+                }
+                var title: String?
+                if let rawTitle = args["title"] {
+                    guard let str = rawTitle.stringValue else {
+                        throw CLIError.usage("title must be a string.")
+                    }
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { title = trimmed }
+                }
                 let body = try LocalAPI.AskBody(
                     contact: requiredString("contact", in: args), project: project,
-                    question: requiredString("question", in: args), sessionId: sessionID
+                    question: requiredString("question", in: args), sessionId: sessionID,
+                    threadId: threadId ?? UUID().uuidString.lowercased(),
+                    threadTitle: title
                 )
                 let request = try await client().ask(body).value
-                return try success(RequestResult(status: request.status, requestId: request.id))
+                return try success(RequestResult(status: request.status, requestId: request.id, threadId: request.threadId))
             case "get_reply":
                 let id = try requiredString("request_id", in: args)
                 var wait = 60
@@ -103,7 +162,7 @@ struct CollabMCP: Sendable {
                     wait = seconds
                 }
                 let request = try await client().get(id, wait: wait).value
-                return try success(RequestResult(status: request.status, answer: request.answer, sources: request.sources))
+                return try success(RequestResult(status: request.status, threadId: request.threadId, answer: request.answer, sources: request.sources))
             case "cancel":
                 let id = try requiredString("request_id", in: args)
                 return try await success(RequestResult(status: client().cancel(id).value.status))
@@ -159,6 +218,7 @@ struct CollabMCP: Sendable {
     private struct RequestResult: Encodable {
         let status: RequestStatus
         var requestId: String? = nil
+        var threadId: String? = nil
         var answer: String? = nil
         var sources: [String]? = nil
     }

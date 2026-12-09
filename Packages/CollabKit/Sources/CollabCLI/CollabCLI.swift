@@ -60,10 +60,32 @@ struct CollabCLI {
                         .joined(separator: "\n")
                 }.joined(separator: "\n")
             }
-        case let .ask(contact, project, question, session, wait):
+        case let .threads(contact):
+            return try await output(client.threads(contact: contact), args) { threads in
+                if threads.isEmpty { return "No conversation threads." }
+                return threads.map { t in
+                    let sessionTag = t.hasAiSession ? " [session active]" : ""
+                    let proj = t.project.isEmpty ? "" : " (\(t.project))"
+                    return "\(t.id) · \(t.contact)\(proj) — \(t.title)\(sessionTag) (\(t.messageCount) msgs)"
+                }.joined(separator: "\n")
+            }
+        case let .thread(id):
+            return try await output(client.thread(id), args) { detail in
+                var lines = ["Thread \(detail.thread.id) · \(detail.thread.contact) — \(detail.thread.title)"]
+                for msg in detail.messages {
+                    let who = msg.direction == .outgoing ? "me" : detail.thread.contact
+                    lines.append("\n[\(msg.id)] Q (\(who)): \(msg.question)")
+                    if let answer = msg.answer { lines.append("A: \(answer)") }
+                    else { lines.append("Status: \(msg.status.rawValue)") }
+                }
+                return lines.joined(separator: "\n")
+            }
+        case let .ask(contact, project, question, session, wait, thread, title):
             let created = try await client.ask(.init(
                 contact: contact, project: project, question: question,
-                sessionId: session ?? "cli-\(UUID().uuidString.lowercased())"
+                sessionId: session ?? "cli-\(UUID().uuidString.lowercased())",
+                threadId: thread ?? UUID().uuidString.lowercased(),
+                threadTitle: title
             ))
             if let wait {
                 return try await output(client.get(created.value.id, wait: wait), args, format: formatRequest)
@@ -107,6 +129,7 @@ struct CollabCLI {
 
     private static func formatRequest(_ request: LocalAPI.RequestInfo) -> String {
         var lines = ["\(request.id) — \(request.status.rawValue)"]
+        if let threadId = request.threadId { lines.append("Thread: \(threadId)") }
         if request.status == .held { lines.append("The owner must review the reply in the app.") }
         if let answer = request.answer { lines.append(answer) }
         if let sources = request.sources, !sources.isEmpty {

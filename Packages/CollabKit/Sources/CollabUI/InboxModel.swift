@@ -18,10 +18,20 @@ public struct InboxActions {
     public var decideWithOptions: (_ requestID: String, _ decision: Decision, _ folderPath: String?, _ aiToolID: String?) -> Void = { _, _, _, _ in }
     /// Copy the answer prompt of an allowed (processing) incoming request (with the conversation so far) to the clipboard.
     public var copyPrompt: (_ requestID: String) -> Void = { _ in }
-    /// "新话题" with this friend: later answers on both sides stop seeing earlier exchanges.
+    /// "新话题" with this friend: starts a brand-new persistent consultation thread and selects it.
     public var startNewTopic: (_ contactID: String) -> Void = { _ in }
+    /// Create a new persistent thread with an optional title & project, returning its ID immediately.
+    public var createThread: (_ contactID: String, _ title: String, _ project: String) -> String = { _, _, _ in UUID().uuidString.lowercased() }
+    /// Rename an existing thread.
+    public var renameThread: (_ threadID: String, _ title: String) -> Void = { _, _ in }
+    /// Clear the bound local AI CLI session on a thread (messages stay; next turn starts a fresh CLI session with history).
+    public var resetThreadSession: (_ threadID: String) -> Void = { _ in }
+    /// Archive (hide) a thread.
+    public var archiveThread: (_ threadID: String) -> Void = { _ in }
     /// The owner has seen this friend's conversation: clear its unread replies.
     public var markRead: (_ contactID: String) -> Void = { _ in }
+    /// The owner has seen a specific thread: clear unread replies in that thread.
+    public var markThreadRead: (_ contactID: String, _ threadID: String) -> Void = { _, _ in }
     /// Owner types the answer instead of using an AI tool.
     public var replyManually: (_ requestID: String, _ text: String) -> Void = { _, _ in }
     /// Held reply (flagged by secret scan / out of scope): send as is, or reject.
@@ -30,6 +40,8 @@ public struct InboxActions {
     public var revokeGrant: (_ grantID: String) -> Void = { _ in }
     /// Ask a friend about one of their shared projects (or empty string for a general question).
     public var ask: (_ contactID: String, _ project: String, _ question: String) -> Void = { _, _, _ in }
+    /// Ask a friend inside a specific persistent thread.
+    public var askInThread: (_ contactID: String, _ threadID: String?, _ project: String, _ question: String) -> Void = { _, _, _, _ in }
     /// "claude" / "codex" / nil (off): local AI CLI that answers allowed requests by itself.
     public var setAutoReply: (_ preset: String?) -> Void = { _ in }
     public var retryAutoReply: (_ requestID: String) -> Void = { _ in }
@@ -58,6 +70,7 @@ public struct InboxActions {
 
     public var acceptFriend: (_ contactID: String) -> Void = { _ in }
     public var rejectFriend: (_ contactID: String) -> Void = { _ in }      // also cancels my own `requested` entry
+    public var setContactAlias: (_ contactID: String, _ alias: String?) -> Void = { _, _ in }
     public var addNearby: (_ peer: NearbyPeer) -> Void = { _ in }
     public var addFriendLink: (_ link: String) -> Void = { _ in }          // collabinbox://add?...
     public var myFriendLink: () -> String = { "" }
@@ -73,6 +86,7 @@ public struct InboxActions {
 /// Main window destination. The popover sets `InboxModel.pendingSelection`; MainWindowView consumes and clears it.
 public enum WorkspaceSelection: Equatable, Hashable, Sendable {
     case friend(String)
+    case thread(contactID: String, threadID: String)
     case settings
     case projects
 }
@@ -120,7 +134,9 @@ public final class InboxModel {
     public var replyDefaults = ReplyDefaults()
     public var mcpClients: [MCPClientStatus] = []
     public var collabBinaryPath = ""
-    /// Start of the current topic per friend (contact ID → date); the conversation shows a divider there.
+    /// Active persistent conversation threads across all friends, most recently updated first.
+    public var threads: [ConversationThread] = []
+    /// Start of the current topic per friend (contact ID → date); kept for legacy divider compatibility.
     public var topicStarts: [String: Date] = [:]
     /// Outgoing request IDs whose reply arrived since the owner last looked at that friend's conversation.
     public var unreadReplies: Set<String> = []
@@ -134,14 +150,26 @@ public final class InboxModel {
 
     public init() {}
 
-    public func contactName(_ id: String) -> String { contacts.first { $0.id == id }?.name ?? "Unknown" }
+    public func contactName(_ id: String) -> String { contacts.first { $0.id == id }?.displayName ?? "Unknown" }
     /// Incoming requests waiting for me (awaitingApproval + held) for one contact.
     public func waitingCount(_ contactID: String) -> Int {
         incoming.filter { $0.contactID == contactID && ($0.status == .awaitingApproval || $0.status == .held) }.count
     }
 
+    public func waitingCount(contactID: String, threadID: String) -> Int {
+        incoming.filter {
+            $0.contactID == contactID && $0.threadID == threadID && ($0.status == .awaitingApproval || $0.status == .held)
+        }.count
+    }
+
     public func unreadCount(_ contactID: String) -> Int {
         outgoing.filter { $0.contactID == contactID && unreadReplies.contains($0.id) }.count
+    }
+
+    public func unreadCount(contactID: String, threadID: String) -> Int {
+        outgoing.filter {
+            $0.contactID == contactID && $0.threadID == threadID && unreadReplies.contains($0.id)
+        }.count
     }
 
     /// Menu bar and Dock badge: friend requests + questions/held replies waiting for me + unread replies.

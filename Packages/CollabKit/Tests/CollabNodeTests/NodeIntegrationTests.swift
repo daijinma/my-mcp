@@ -466,3 +466,202 @@ private final class ChangeFlag: @unchecked Sendable {
         #expect(try await pair.a.core.history(contactID: bob, before: received.id).isEmpty)
     }
 }
+
+@Test func cliSessionCommandBuildersAndParsersCoverAllFiveTools() {
+    // 1. Claude Code (fresh + resume)
+    let cFresh = AutoReplySessionCLI.invocation(
+        toolID: "claude2", binaryPath: "/usr/local/bin/claude2", fallbackCommand: "fallback",
+        resumeSessionID: nil, freshSessionUUID: "11111111-2222-3333-4444-555555555555"
+    )
+    #expect(!cFresh.isResume)
+    #expect(cFresh.preassignedSessionID == "11111111-2222-3333-4444-555555555555")
+    #expect(cFresh.command.contains("--session-id '11111111-2222-3333-4444-555555555555'"))
+
+    let cResume = AutoReplySessionCLI.invocation(
+        toolID: "claude2", binaryPath: "/usr/local/bin/claude2", fallbackCommand: "fallback",
+        resumeSessionID: "11111111-2222-3333-4444-555555555555"
+    )
+    #expect(cResume.isResume)
+    #expect(cResume.command.contains("--resume '11111111-2222-3333-4444-555555555555'"))
+
+    // 2. Codex (JSONL thread.started + item.completed + resume)
+    let codexFresh = AutoReplySessionCLI.invocation(
+        toolID: "codex", binaryPath: "/opt/homebrew/bin/codex", fallbackCommand: "fallback", resumeSessionID: nil
+    )
+    #expect(codexFresh.outputMode == .codexJSONL)
+    #expect(codexFresh.command.contains("exec --sandbox read-only --skip-git-repo-check --json -"))
+    let codexJSONL = """
+    {"type":"thread.started","thread_id":"0194-codex-thread"}
+    {"type":"item.completed","item":{"type":"agent_message","text":"<answer>\\nCodex ok\\n</answer>\\n<sources>\\n</sources>"}}
+    """
+    let parsedCodex = AutoReplySessionCLI.parseOutput(codexJSONL, mode: .codexJSONL, fallbackSessionID: nil)
+    #expect(parsedCodex.sessionID == "0194-codex-thread")
+    #expect(Prompt.parseAutoAnswer(parsedCodex.text).body == "Codex ok")
+
+    let codexResume = AutoReplySessionCLI.invocation(
+        toolID: "codex", binaryPath: "/opt/homebrew/bin/codex", fallbackCommand: "fallback",
+        resumeSessionID: "0194-codex-thread"
+    )
+    #expect(codexResume.isResume)
+    #expect(codexResume.command.contains("exec resume --skip-git-repo-check --json"))
+    #expect(codexResume.command.contains("'0194-codex-thread' -"))
+
+    // 3. Gemini CLI
+    let gFresh = AutoReplySessionCLI.invocation(
+        toolID: "gemini", binaryPath: "/usr/local/bin/gemini", fallbackCommand: "fallback",
+        resumeSessionID: nil, freshSessionUUID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    )
+    #expect(gFresh.command.contains("--session-id 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'"))
+    let gResume = AutoReplySessionCLI.invocation(
+        toolID: "gemini", binaryPath: "/usr/local/bin/gemini", fallbackCommand: "fallback",
+        resumeSessionID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    )
+    #expect(gResume.command.contains("--resume 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'"))
+
+    // 4. Antigravity (agy) JSON
+    let agyFresh = AutoReplySessionCLI.invocation(
+        toolID: "agy", binaryPath: "/Users/me/.local/bin/agy", fallbackCommand: "fallback", resumeSessionID: nil
+    )
+    #expect(agyFresh.outputMode == .agyJSON)
+    #expect(agyFresh.command.contains("--output-format json"))
+    let agyOut = """
+    login noise
+    {"conversation_id":"conv-99","result":"<answer>\\nAgy ok\\n</answer>\\n<sources>\\n</sources>"}
+    """
+    let parsedAgy = AutoReplySessionCLI.parseOutput(agyOut, mode: .agyJSON, fallbackSessionID: nil)
+    #expect(parsedAgy.sessionID == "conv-99")
+    #expect(Prompt.parseAutoAnswer(parsedAgy.text).body == "Agy ok")
+    let agyResume = AutoReplySessionCLI.invocation(
+        toolID: "agy", binaryPath: "/Users/me/.local/bin/agy", fallbackCommand: "fallback", resumeSessionID: "conv-99"
+    )
+    #expect(agyResume.command.contains("--resume 'conv-99'"))
+
+    // 5. OpenCode JSONL
+    let ocFresh = AutoReplySessionCLI.invocation(
+        toolID: "opencode", binaryPath: "/Users/me/.opencode/bin/opencode", fallbackCommand: "fallback", resumeSessionID: nil
+    )
+    #expect(ocFresh.outputMode == .openCodeJSONL)
+    #expect(ocFresh.command.contains("--format json"))
+    let ocOut = """
+    {"type":"step_start","sessionID":"ses_abc123"}
+    {"type":"text","sessionID":"ses_abc123","part":{"type":"text","text":"<answer>\\nOpenCode ok\\n</answer>\\n<sources>\\n</sources>"}}
+    """
+    let parsedOC = AutoReplySessionCLI.parseOutput(ocOut, mode: .openCodeJSONL, fallbackSessionID: nil)
+    #expect(parsedOC.sessionID == "ses_abc123")
+    #expect(Prompt.parseAutoAnswer(parsedOC.text).body == "OpenCode ok")
+    let ocResume = AutoReplySessionCLI.invocation(
+        toolID: "opencode", binaryPath: "/Users/me/.opencode/bin/opencode", fallbackCommand: "fallback", resumeSessionID: "ses_abc123"
+    )
+    #expect(ocResume.command.contains("-s 'ses_abc123'"))
+}
+
+/// End-to-end test: fixed `thread_id` shared across peers, native CLI `--session-id` -> `--resume` reuse,
+/// delta sync for manual human replies, automatic fallback on resume failure, and Local API `/threads`.
+@Test func persistentThreadNativeSessionResumeAndFallback() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, bob in
+        let binDir = pair.dir.appendingPathComponent("fake-bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let fakeClaude = binDir.appendingPathComponent("claude")
+        let failFlag = pair.dir.appendingPathComponent("fail-resume.flag")
+        let logFile = pair.dir.appendingPathComponent("claude.log")
+
+        // Fake `claude` binary: echoes mode/sessionID and whether stdin had <recent_updates> or <history>.
+        // If `fail-resume.flag` exists when called with --resume, removes the flag and exits 1 to test fallback.
+        let script = """
+        #!/bin/sh
+        MODE="unknown"
+        SID=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --session-id) MODE="fresh"; SID="$2"; shift 2 ;;
+                --resume) MODE="resume"; SID="$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        PROMPT="$(cat)"
+        if [ "$MODE" = "resume" ] && [ -f "\(failFlag.path)" ]; then
+            rm -f "\(failFlag.path)"
+            echo "session expired" >&2
+            exit 1
+        fi
+        HAS_HISTORY="no"
+        HAS_DELTA="no"
+        echo "$PROMPT" | grep -q "<history>" && HAS_HISTORY="yes"
+        echo "$PROMPT" | grep -q "<recent_updates>" && HAS_DELTA="yes"
+        printf '%s|%s|hist=%s|delta=%s\\n' "$MODE" "$SID" "$HAS_HISTORY" "$HAS_DELTA" >> "\(logFile.path)"
+        printf '<answer>\\nmode=%s sid=%s hist=%s delta=%s\\n</answer>\\n<sources>\\n</sources>\\n' "$MODE" "$SID" "$HAS_HISTORY" "$HAS_DELTA"
+        """
+        try Data(script.utf8).write(to: fakeClaude)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeClaude.path)
+
+        let tool = LocalAITool(id: "claude", title: "Claude Code", binaryPath: fakeClaude.path, command: "\(fakeClaude.path) -p")
+        await pair.a.setDetectedTools([tool])
+        await pair.a.setReplyDefaults(ReplyDefaults(toolID: "claude", folderPath: pair.dir.path, permission: .autoAI))
+
+        // Turn 1: Bob creates a persistent thread and asks first question -> Alice runs `--session-id <uuid>`
+        let sharedThread = try await pair.b.core.createThread(contactID: alice, title: "长期排查", project: "main", id: "thread-fixed-1")
+        let q1 = try await pair.b.ask(contactID: alice, sessionID: "s1", project: "main", question: "First question?", threadID: sharedThread.id)
+        try await until { try await pair.b.core.request(q1.id).status == .sent }
+        let r1 = try #require(try await pair.b.core.outgoingReply(q1.id))
+        #expect(r1.body.contains("mode=fresh"))
+        #expect(r1.body.contains("hist=no"))
+
+        let aliceThread1 = try await pair.a.core.thread(sharedThread.id)
+        #expect(aliceThread1.title == "长期排查")
+        let boundSessionID = try #require(aliceThread1.aiSessionID)
+        #expect(r1.body.contains("sid=\(boundSessionID)"))
+
+        // Turn 2: Follow-up in same thread -> Alice reuses `--resume <boundSessionID>` without full `<history>`
+        let q2 = try await pair.b.ask(contactID: alice, sessionID: "s2", project: "main", question: "Second question?", threadID: sharedThread.id)
+        try await until { try await pair.b.core.request(q2.id).status == .sent }
+        let r2 = try #require(try await pair.b.core.outgoingReply(q2.id))
+        #expect(r2.body.contains("mode=resume"))
+        #expect(r2.body.contains("sid=\(boundSessionID)"))
+        #expect(r2.body.contains("hist=no"))
+        #expect(r2.body.contains("delta=no"))
+
+        // Turn 3: Simulate a human manual reply in between (outside AI session); manual reply must NOT wipe the bound AI session,
+        // and the next AI turn should resume the same session with `<recent_updates>` delta.
+        let manualIn = try await pair.a.core.receive(contactID: bob, sessionID: "s3", project: "main",
+                                                     question: "Human note?", threadID: sharedThread.id)
+        _ = try await pair.a.core.decide(requestID: manualIn.id, .allowOnce, channel: .gui,
+                                         folderPath: pair.dir.path, aiTool: "manual")
+        _ = try await pair.a.core.answer(requestID: manualIn.id, body: "Human clarified.", sources: [], author: .owner)
+        #expect(try await pair.a.core.thread(sharedThread.id).aiSessionID == boundSessionID)
+
+        let q3 = try await pair.b.ask(contactID: alice, sessionID: "s4", project: "main", question: "Third question?", threadID: sharedThread.id)
+        try await until { try await pair.b.core.request(q3.id).status == .sent }
+        let r3 = try #require(try await pair.b.core.outgoingReply(q3.id))
+        #expect(r3.body.contains("mode=resume"))
+        #expect(r3.body.contains("sid=\(boundSessionID)"))
+        #expect(r3.body.contains("delta=yes"))
+
+        // Turn 4: Simulate expired/corrupted local session -> `--resume` fails once, automatically falls back to fresh `--session-id` with `<history>`!
+        try Data("1".utf8).write(to: failFlag)
+        let q4 = try await pair.b.ask(contactID: alice, sessionID: "s5", project: "main", question: "Fourth after expire?", threadID: sharedThread.id)
+        try await until { try await pair.b.core.request(q4.id).status == .sent }
+        let r4 = try #require(try await pair.b.core.outgoingReply(q4.id))
+        #expect(r4.body.contains("mode=fresh"))
+        #expect(r4.body.contains("hist=yes"))
+        let newSessionID = try #require(try await pair.a.core.thread(sharedThread.id).aiSessionID)
+        #expect(newSessionID != boundSessionID)
+
+        // Verify Local API `/threads` and `/threads/{id}` on Bob's node
+        let cfgData = try Data(contentsOf: pair.dir.appendingPathComponent("Bob").appendingPathComponent(LocalAPI.configFile))
+        let cfg = try LocalAPI.decoder.decode(LocalAPI.LocalConfig.self, from: cfgData)
+        var listReq = URLRequest(url: URL(string: "http://127.0.0.1:\(cfg.port)/threads?contact=Alice")!)
+        listReq.setValue("Bearer \(cfg.token)", forHTTPHeaderField: "Authorization")
+        let (listData, _) = try await URLSession.shared.data(for: listReq)
+        let threads = try LocalAPI.decoder.decode([LocalAPI.ThreadInfo].self, from: listData)
+        #expect(threads.first?.id == sharedThread.id)
+        #expect(threads.first?.title == "长期排查")
+
+        var detailReq = URLRequest(url: URL(string: "http://127.0.0.1:\(cfg.port)/threads/\(sharedThread.id)")!)
+        detailReq.setValue("Bearer \(cfg.token)", forHTTPHeaderField: "Authorization")
+        let (detailData, _) = try await URLSession.shared.data(for: detailReq)
+        let detail = try LocalAPI.decoder.decode(LocalAPI.ThreadDetail.self, from: detailData)
+        #expect(detail.thread.id == sharedThread.id)
+        #expect(detail.messages.count == 4)
+    }
+}

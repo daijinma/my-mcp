@@ -54,6 +54,18 @@ struct LocalClient: Sendable {
         try await send("/contacts")
     }
 
+    func threads(contact: String? = nil) async throws -> LocalResponse<[LocalAPI.ThreadInfo]> {
+        var query: [URLQueryItem] = []
+        if let contact, !contact.isEmpty {
+            query.append(URLQueryItem(name: "contact", value: contact))
+        }
+        return try await send("/threads", queryItems: query)
+    }
+
+    func thread(_ id: String) async throws -> LocalResponse<LocalAPI.ThreadDetail> {
+        try await send("/threads/\(Self.pathSegment(id))")
+    }
+
     func ask(_ body: LocalAPI.AskBody) async throws -> LocalResponse<LocalAPI.RequestInfo> {
         try await send("/ask", method: "POST", body: LocalAPI.encoder.encode(body))
     }
@@ -88,15 +100,19 @@ struct LocalClient: Sendable {
     }
 
     private func send<Value: Decodable>(
-        _ path: String, method: String = "GET", body: Data? = nil, wait: Int? = nil
+        _ path: String, method: String = "GET", body: Data? = nil, wait: Int? = nil, queryItems: [URLQueryItem] = []
     ) async throws -> LocalResponse<Value> {
         var endpoint = URLComponents()
         endpoint.scheme = "http"
         endpoint.host = "127.0.0.1"
         endpoint.port = config.port
         endpoint.percentEncodedPath = path
+        var items = queryItems
         if let wait {
-            endpoint.queryItems = [URLQueryItem(name: "wait", value: String(wait))]
+            items.append(URLQueryItem(name: "wait", value: String(wait)))
+        }
+        if !items.isEmpty {
+            endpoint.queryItems = items
         }
         guard let url = endpoint.url else { throw CLIError.api("Invalid MyMCP endpoint.") }
 
