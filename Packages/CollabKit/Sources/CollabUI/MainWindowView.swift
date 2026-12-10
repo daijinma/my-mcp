@@ -1520,7 +1520,9 @@ private struct WorkspaceOutgoingCard: View {
                                 project: request.project,
                                 question: request.question,
                                 answer: reply.body,
-                                sources: reply.sources
+                                sources: reply.sources,
+                                threadID: request.threadID,
+                                includeMCPHint: model.mcpInstalledCount > 0
                             )
                             Pasteboard.copy(handoff)
                             copied = true
@@ -1610,12 +1612,12 @@ private struct WorkspaceIncomingCard: View {
         } else if let folder = model.replyDefaults.folderPath, !folder.isEmpty {
             folderPath = folder
         } else {
-            folderPath = model.projects.first?.path ?? ""
+            folderPath = model.projects.first(where: \.exposed)?.path ?? model.projects.first?.path ?? ""
         }
 
         _selectedToolID = State(initialValue: toolID)
         _selectedFolderPath = State(initialValue: folderPath)
-        _showApprovalOptions = State(initialValue: folderPath.isEmpty)
+        _showApprovalOptions = State(initialValue: !request.project.isEmpty && folderPath.isEmpty)
     }
 
     private var heldDraft: Draft? { model.heldDrafts[request.id] }
@@ -1688,7 +1690,10 @@ private struct WorkspaceIncomingCard: View {
     private var approvalPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                if selectedFolderPath.isEmpty {
+                if selectedFolderPath.isEmpty && request.project.isEmpty {
+                    Text("由 \(model.aiToolTitle(selectedToolID)) 自由回答（不绑定目录）")
+                        .lineLimit(1)
+                } else if selectedFolderPath.isEmpty {
                     Text("请先选择文件夹")
                         .foregroundStyle(.secondary)
                 } else {
@@ -1716,7 +1721,7 @@ private struct WorkspaceIncomingCard: View {
 
                 approvalAction
                     .buttonStyle(.borderedProminent)
-                    .disabled(selectedFolderPath.isEmpty)
+                    .disabled(selectedFolderPath.isEmpty && !request.project.isEmpty)
             }
             .controlSize(.small)
         }
@@ -1808,9 +1813,9 @@ private struct WorkspaceIncomingCard: View {
             .font(.callout)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .foregroundStyle(selectedFolderPath.isEmpty ? Color.secondary : Color.white)
+            .foregroundStyle(selectedFolderPath.isEmpty && !request.project.isEmpty ? Color.secondary : Color.white)
             .background(
-                selectedFolderPath.isEmpty ? Color.secondary.opacity(0.12) : Color.accentColor,
+                selectedFolderPath.isEmpty && !request.project.isEmpty ? Color.secondary.opacity(0.12) : Color.accentColor,
                 in: RoundedRectangle(cornerRadius: 5)
             )
         } else {
@@ -1826,9 +1831,10 @@ private struct WorkspaceIncomingCard: View {
     }
 
     private func approve(_ decision: Decision) {
-        guard !selectedFolderPath.isEmpty else { return }
+        guard !selectedFolderPath.isEmpty || request.project.isEmpty else { return }
         let toolArg = selectedToolID.isEmpty ? "manual" : selectedToolID
-        model.actions.decideWithOptions(request.id, decision, selectedFolderPath, toolArg)
+        let folderArg = selectedFolderPath.isEmpty ? nil : selectedFolderPath
+        model.actions.decideWithOptions(request.id, decision, folderArg, toolArg)
         if selectedToolID.isEmpty {
             // The app copies the prompt once the decision is stored (it must name the approved folder).
             onToast("提示词已复制，粘贴到 AI 工具中即可回复")
@@ -1904,7 +1910,7 @@ private struct WorkspaceIncomingCard: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(selectedFolderPath.isEmpty && !selectedToolID.isEmpty)
+                        .disabled(selectedFolderPath.isEmpty && !request.project.isEmpty && !selectedToolID.isEmpty)
                     }
                 }
             }
@@ -2396,6 +2402,29 @@ private struct WorkspaceSettingsPane: View {
                     }
                     .buttonStyle(.plain)
                 }
+            }
+
+            Divider()
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已批准话题内自动续聊")
+                        .font(.callout)
+                    Text("在「每次询问」模式下，批准话题首条消息后，同一话题内的后续追问自动回复")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                NativeSwitchToggle(
+                    isOn: Binding(
+                        get: { defaults.autoApproveThreadFollowUps },
+                        set: { enabled in
+                            var updated = defaults
+                            updated.autoApproveThreadFollowUps = enabled
+                            model.actions.setReplyDefaults(updated)
+                        }
+                    )
+                )
             }
         }
     }

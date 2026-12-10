@@ -54,9 +54,9 @@ public struct NodeConfig: Sendable {
     public var bindHost: String = "0.0.0.0"
     /// Override the primary LAN address used in links and pairing offers.
     public var advertisedHost: String?
-    /// Shell used for the auto-reply command. Default = the owner's interactive login zsh, so the command sees the same
-    /// PATH and environment as in their terminal. Tests use /bin/sh.
-    public var autoReplyShell = ["/bin/zsh", "-ilc"]
+    /// Shell used for the auto-reply command. Default = the owner's login zsh (with ~/.zshrc sourced non-interactively
+    /// in AutoReplyRunner), so the command sees PATH and env without interactive tty/stdin interference. Tests use /bin/sh.
+    public var autoReplyShell = ["/bin/zsh", "-lc"]
     public var autoReplyTimeout: TimeInterval = 300
     /// CIDR list; empty = RFC 1918 + link-local + loopback. Requests from other source IPs get 403.
     public var allowedRanges: [String] = []
@@ -315,6 +315,43 @@ public actor NodeHost {
     func contact(_ id: String) async throws -> Contact {
         guard let c = try await core.contacts().first(where: { $0.id == id }) else { throw CollabError.notFound }
         return c
+    }
+
+    var freeChatDirectory: URL {
+        config.dataDir.appendingPathComponent("free-chat", isDirectory: true)
+    }
+
+    func ensureFreeChatDirectory() throws -> String {
+        let dir = freeChatDirectory
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dir.path) {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        }
+        return dir.path
+    }
+
+    /// Resolves the local folder for answering an incoming request.
+    /// Free questions (`project == ""`) fall back to an isolated `0700` empty directory under `dataDir` instead of `$HOME`.
+    public func resolveFolder(for request: Request, thread: ConversationThread?) async throws -> String? {
+        if let folder = request.folderPath, !folder.isEmpty {
+            return folder
+        }
+        if let threadFolder = thread?.folderPath, !threadFolder.isEmpty {
+            return threadFolder
+        }
+        let projects = try await core.projects()
+        if !request.project.isEmpty {
+            return projects.first(where: { $0.name == request.project && $0.exposed })?.path
+        }
+        if let defaultFolder = replyDefaults.folderPath, !defaultFolder.isEmpty {
+            return defaultFolder
+        }
+        if let firstExposed = projects.first(where: \.exposed)?.path, !firstExposed.isEmpty {
+            return firstExposed
+        }
+        return try ensureFreeChatDirectory()
     }
 
     public func ask(contactID: String, sessionID: String, project: String, question: String,

@@ -206,8 +206,9 @@ public actor Core {
                 case .allowTemporary: (.temporary, "*", now + config.temporaryGrant, config.temporaryGrant)
                 case .allowToday: (.today, "*", endOfToday, remainingToday)
                 case .allowAlways: (.always, "*", now + century, century)
-                default: (.once, request.sessionID, request.expiresAt, config.approvalTTL)
+                default: (.once, request.sessionID, now + config.approvalTTL, config.approvalTTL)
                 }
+                request.expiresAt = max(request.expiresAt, now + config.approvalTTL)
                 let grant = Grant(id: ulid(at: now), contactID: request.contactID, sessionID: session,
                                   project: request.project, kind: kind,
                                   requestID: kind == .once ? requestID : nil, createdAt: now,
@@ -465,6 +466,53 @@ public actor Core {
             let query = AuditEvent.order(Column("id"))
             if let requestID { return try query.filter(Column("request_id") == requestID).fetchAll(db) }
             return try query.fetchAll(db)
+        }
+    }
+
+    /// True if `contactID` has an incoming request in `threadID` that the owner previously approved (or answered)
+    /// within `within` seconds, with no newer `deny` in the thread or newer grant revocation for this contact.
+    public func hasApprovedIncoming(contactID: String, threadID: String, within: TimeInterval = 8 * 3600) throws -> Bool {
+        let cleanThreadID = threadID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanThreadID.isEmpty else { return false }
+        let cutoff = clock().addingTimeInterval(-within).timeIntervalSinceReferenceDate
+        return try store.db.read { db in
+            guard let lastApprovedAt = try Double.fetchOne(db, sql: """
+                SELECT MAX(COALESCE(approvals.decided_at, requests.created_at))
+                FROM requests
+                LEFT JOIN approvals
+                  ON approvals.request_id = requests.id
+                 AND approvals.stage = 'process'
+                WHERE requests.direction = 'in'
+                  AND requests.contact_id = ?
+                  AND requests.thread_id = ?
+                  AND (requests.status = 'sent' OR (approvals.id IS NOT NULL AND approvals.decision != 'deny'))
+                """, arguments: [contactID, cleanThreadID]),
+                lastApprovedAt >= cutoff
+            else {
+                return false
+            }
+            if let deniedAt = try Double.fetchOne(db, sql: """
+                SELECT MAX(approvals.decided_at)
+                FROM approvals
+                JOIN requests ON requests.id = approvals.request_id
+                WHERE requests.direction = 'in'
+                  AND requests.contact_id = ?
+                  AND requests.thread_id = ?
+                  AND approvals.stage = 'process'
+                  AND approvals.decision = 'deny'
+                """, arguments: [contactID, cleanThreadID]),
+               deniedAt >= lastApprovedAt {
+                return false
+            }
+            if let revokedAt = try Double.fetchOne(db, sql: """
+                SELECT MAX(revoked_at)
+                FROM grants
+                WHERE contact_id = ? AND revoked_at IS NOT NULL
+                """, arguments: [contactID]),
+               revokedAt >= lastApprovedAt {
+                return false
+            }
+            return true
         }
     }
 

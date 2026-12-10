@@ -187,7 +187,7 @@ import Testing
                 #expect(body.threadId != nil && !body.threadId!.isEmpty)
                 return Self.requestJSON
             case "/requests/r1":
-                #expect(request.url?.query == "wait=60")
+                #expect(request.url?.query == "wait=30")
                 return Self.requestJSON
             case "/requests/r1/cancel":
                 return Self.requestJSON
@@ -237,6 +237,24 @@ import Testing
         ] {
             #expect(await mcp.call(params).isError == true)
         }
+    }
+
+    @Test func handoffPromptIncludesThreadIDAndMCPHint() {
+        let withHint = Prompt.handoffToAI(
+            from: "Sam", project: "demo", question: "How?", answer: "Works",
+            sources: [.init(path: "a.swift", startLine: 1, endLine: 2)],
+            threadID: "t-123", includeMCPHint: true
+        )
+        #expect(withHint.contains("话题 ID：t-123"))
+        #expect(withHint.contains("thread_id=\"t-123\""))
+        #expect(withHint.contains("get_reply"))
+
+        let withoutHint = Prompt.handoffToAI(
+            from: "Sam", project: "", question: "How?", answer: "Works",
+            sources: [], threadID: "t-123", includeMCPHint: false
+        )
+        #expect(withoutHint.contains("话题 ID：t-123"))
+        #expect(!withoutHint.contains("collab MCP"))
     }
 
     private static let config = LocalAPI.LocalConfig(port: 12345, token: "fixture-token")

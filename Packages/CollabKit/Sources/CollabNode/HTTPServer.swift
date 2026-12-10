@@ -3,6 +3,9 @@ import Foundation
 import Hummingbird
 import HTTPTypes
 import HummingbirdTLS
+import OSLog
+
+private let peerLogger = Logger(subsystem: "MyMCP", category: "HTTPServer")
 
 private struct ConnectionContext: RequestContext {
     var coreContext: CoreRequestContextStorage
@@ -137,26 +140,31 @@ extension NodeHost {
                                            question: body.question, clientRequestID: body.clientRequestId,
                                            newTopic: body.newTopic == true,
                                            threadID: body.threadId, threadTitle: body.threadTitle)
-            if q.status == .awaitingApproval,
-               replyDefaults.allowsAutoProcess() {
+            if q.status == .awaitingApproval {
                 let boundThread: ConversationThread? = if let tid = q.threadID { try? await core.thread(tid) } else { nil }
-                let chosenTool = boundThread?.aiTool.flatMap { $0.isEmpty ? nil : $0 } ?? replyDefaults.toolID
-                if let toolID = chosenTool, !toolID.isEmpty, toolID != "manual",
-                   command(forToolID: toolID) != nil {
-                    let resolvedFolder: String?
-                    if let threadFolder = boundThread?.folderPath, !threadFolder.isEmpty {
-                        resolvedFolder = threadFolder
-                    } else if !q.project.isEmpty,
-                              let proj = try await core.projects().first(where: { $0.name == q.project && $0.exposed }) {
-                        resolvedFolder = proj.path
-                    } else if let defaultFolder = replyDefaults.folderPath, !defaultFolder.isEmpty {
-                        resolvedFolder = defaultFolder
-                    } else {
-                        resolvedFolder = nil
-                    }
-                    if let resolvedFolder {
-                        q = try await core.decide(requestID: q.id, .allowOnce, channel: .gui,
-                                                  folderPath: resolvedFolder, aiTool: toolID)
+                let threadAutoApprove: Bool
+                if replyDefaults.autoApproveThreadFollowUps,
+                   let tid = q.threadID, !tid.isEmpty,
+                   let threadFolder = boundThread?.folderPath, !threadFolder.isEmpty,
+                   let threadTool = boundThread?.aiTool, !threadTool.isEmpty, threadTool != "manual" {
+                    threadAutoApprove = (try? await core.hasApprovedIncoming(contactID: peer.id, threadID: tid)) == true
+                } else {
+                    threadAutoApprove = false
+                }
+                if replyDefaults.allowsAutoProcess() || threadAutoApprove {
+                    let candidates = [boundThread?.aiTool, replyDefaults.toolID]
+                        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty && $0 != "manual" }
+                    let chosenTool = candidates.first(where: { command(forToolID: $0) != nil })
+                        ?? (replyDefaults.toolID != "manual" ? detectedTools.first?.id : nil)
+                    if let toolID = chosenTool,
+                       let resolvedFolder = try? await resolveFolder(for: q, thread: boundThread) {
+                        do {
+                            q = try await core.decide(requestID: q.id, .allowOnce, channel: .gui,
+                                                      folderPath: resolvedFolder, aiTool: toolID)
+                        } catch {
+                            peerLogger.error("Auto-approve decide failed for \(q.id, privacy: .private): \(String(describing: error), privacy: .private)")
+                        }
                     }
                 }
             }
@@ -289,20 +297,14 @@ extension NodeHost {
             }
             return try json(items)
         case (.get, "incoming") where path.count == 1:
-            let projects = try await core.projects()
             let contacts = try await core.contacts()
             var items: [LocalAPI.IncomingItem] = []
             for q in try await core.allowedIncoming() {
                 guard let c = contacts.first(where: { $0.id == q.contactID && $0.status == .active }) else { continue }
-                let resolvedPath: String?
-                if let folder = q.folderPath, !folder.isEmpty {
-                    resolvedPath = folder
-                } else {
-                    resolvedPath = projects.first(where: { $0.name == q.project && $0.exposed })?.path
-                }
-                guard let projectPath = resolvedPath else { continue }
+                let thread: ConversationThread? = if let tid = q.threadID { try? await core.thread(tid) } else { nil }
+                guard let projectPath = try? await resolveFolder(for: q, thread: thread) else { continue }
                 let history = try await core.history(contactID: q.contactID, before: q.id)
-                let threadTitle: String? = if let tid = q.threadID { try? await core.thread(tid).title } else { nil }
+                let threadTitle = thread?.title
                 items.append(.init(id: q.id, from: c.displayName, project: q.project, projectPath: projectPath, question: q.question,
                                    history: history.isEmpty ? nil : history,
                                    threadId: q.threadID, threadTitle: threadTitle?.isEmpty == false ? threadTitle : nil))

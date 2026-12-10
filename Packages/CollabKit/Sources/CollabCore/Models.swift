@@ -73,19 +73,22 @@ public struct ReplyDefaults: Codable, Equatable, Sendable {
     public var allowTodayUntil: Date?
     /// Whether SecretScan / excluded-path safety holds are active before auto-sending replies (default off for now).
     public var safetyHoldEnabled: Bool
+    /// When true, follow-up questions in a thread that the owner already approved auto-reply with the thread's tool & folder.
+    public var autoApproveThreadFollowUps: Bool
 
     public init(toolID: String? = nil, folderPath: String? = nil,
                 permission: PermissionMode = .askEvery, allowTodayUntil: Date? = nil,
-                safetyHoldEnabled: Bool = false) {
+                safetyHoldEnabled: Bool = false, autoApproveThreadFollowUps: Bool = false) {
         self.toolID = toolID
         self.folderPath = folderPath
         self.permission = permission
         self.allowTodayUntil = allowTodayUntil
         self.safetyHoldEnabled = safetyHoldEnabled
+        self.autoApproveThreadFollowUps = autoApproveThreadFollowUps
     }
 
     private enum CodingKeys: String, CodingKey {
-        case toolID, folderPath, permission, allowTodayUntil, safetyHoldEnabled
+        case toolID, folderPath, permission, allowTodayUntil, safetyHoldEnabled, autoApproveThreadFollowUps
     }
 
     public init(from decoder: Decoder) throws {
@@ -95,6 +98,7 @@ public struct ReplyDefaults: Codable, Equatable, Sendable {
         permission = try c.decodeIfPresent(PermissionMode.self, forKey: .permission) ?? .askEvery
         allowTodayUntil = try c.decodeIfPresent(Date.self, forKey: .allowTodayUntil)
         safetyHoldEnabled = try c.decodeIfPresent(Bool.self, forKey: .safetyHoldEnabled) ?? false
+        autoApproveThreadFollowUps = try c.decodeIfPresent(Bool.self, forKey: .autoApproveThreadFollowUps) ?? false
     }
 
     /// True if incoming messages without a per-friend grant should auto-process right now.

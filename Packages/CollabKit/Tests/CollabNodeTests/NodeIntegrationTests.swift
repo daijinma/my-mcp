@@ -502,15 +502,25 @@ private final class ChangeFlag: @unchecked Sendable {
     }
 }
 
-@Test func cliSessionCommandBuildersAndParsersCoverAllFiveTools() {
-    // 1. Claude Code (fresh + resume)
+@Test func cliSessionCommandBuildersAndParsersCoverAllFiveTools() throws {
+    // 1. Claude Code (fresh + resume + JSON output + error detection)
     let cFresh = AutoReplySessionCLI.invocation(
         toolID: "claude2", binaryPath: "/usr/local/bin/claude2", fallbackCommand: "fallback",
         resumeSessionID: nil, freshSessionUUID: "11111111-2222-3333-4444-555555555555"
     )
     #expect(!cFresh.isResume)
+    #expect(cFresh.outputMode == .claudeJSON)
     #expect(cFresh.preassignedSessionID == "11111111-2222-3333-4444-555555555555")
     #expect(cFresh.command.contains("--session-id '11111111-2222-3333-4444-555555555555'"))
+    #expect(cFresh.command.contains("--output-format json"))
+    #expect(cFresh.command.contains("--permission-mode dontAsk"))
+    let claudeJSON = #"{"type":"result","subtype":"success","is_error":false,"session_id":"c-sid-1","result":"<answer>\nClaude ok\n</answer>\n<sources>\n</sources>"}"#
+    let parsedClaude = try AutoReplySessionCLI.parseOutput(claudeJSON, mode: .claudeJSON, fallbackSessionID: nil)
+    #expect(parsedClaude.sessionID == "c-sid-1")
+    #expect(Prompt.parseAutoAnswer(parsedClaude.text).body == "Claude ok")
+    #expect(throws: (any Error).self) {
+        _ = try AutoReplySessionCLI.parseOutput(#"{"type":"result","is_error":true,"result":"Not logged in"}"#, mode: .claudeJSON, fallbackSessionID: nil)
+    }
 
     let cResume = AutoReplySessionCLI.invocation(
         toolID: "claude2", binaryPath: "/usr/local/bin/claude2", fallbackCommand: "fallback",
@@ -519,19 +529,24 @@ private final class ChangeFlag: @unchecked Sendable {
     #expect(cResume.isResume)
     #expect(cResume.command.contains("--resume '11111111-2222-3333-4444-555555555555'"))
 
-    // 2. Codex (JSONL thread.started + item.completed + resume)
+    // 2. Codex (JSONL thread.started + item.completed + resume + error detection)
     let codexFresh = AutoReplySessionCLI.invocation(
         toolID: "codex", binaryPath: "/opt/homebrew/bin/codex", fallbackCommand: "fallback", resumeSessionID: nil
     )
     #expect(codexFresh.outputMode == .codexJSONL)
-    #expect(codexFresh.command.contains("exec --sandbox read-only --skip-git-repo-check --json -"))
+    #expect(codexFresh.command.contains("exec --sandbox read-only --skip-git-repo-check --json"))
+    #expect(codexFresh.command.contains("approval_policy=\"never\""))
     let codexJSONL = """
     {"type":"thread.started","thread_id":"0194-codex-thread"}
+    {"type":"item.completed","item":{"type":"reasoning","text":"thinking..."}}
     {"type":"item.completed","item":{"type":"agent_message","text":"<answer>\\nCodex ok\\n</answer>\\n<sources>\\n</sources>"}}
     """
-    let parsedCodex = AutoReplySessionCLI.parseOutput(codexJSONL, mode: .codexJSONL, fallbackSessionID: nil)
+    let parsedCodex = try AutoReplySessionCLI.parseOutput(codexJSONL, mode: .codexJSONL, fallbackSessionID: nil)
     #expect(parsedCodex.sessionID == "0194-codex-thread")
     #expect(Prompt.parseAutoAnswer(parsedCodex.text).body == "Codex ok")
+    #expect(throws: (any Error).self) {
+        _ = try AutoReplySessionCLI.parseOutput(#"{"type":"turn.failed","error":{"message":"rate limit"}}"#, mode: .codexJSONL, fallbackSessionID: nil)
+    }
 
     let codexResume = AutoReplySessionCLI.invocation(
         toolID: "codex", binaryPath: "/opt/homebrew/bin/codex", fallbackCommand: "fallback",
@@ -539,6 +554,7 @@ private final class ChangeFlag: @unchecked Sendable {
     )
     #expect(codexResume.isResume)
     #expect(codexResume.command.contains("exec resume --skip-git-repo-check --json"))
+    #expect(codexResume.command.contains("approval_policy=\"never\""))
     #expect(codexResume.command.contains("'0194-codex-thread' -"))
 
     // 3. Gemini CLI
@@ -553,25 +569,29 @@ private final class ChangeFlag: @unchecked Sendable {
     )
     #expect(gResume.command.contains("--resume 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'"))
 
-    // 4. Antigravity (agy) JSON
+    // 4. Antigravity (agy) JSON + error detection
     let agyFresh = AutoReplySessionCLI.invocation(
         toolID: "agy", binaryPath: "/Users/me/.local/bin/agy", fallbackCommand: "fallback", resumeSessionID: nil
     )
     #expect(agyFresh.outputMode == .agyJSON)
     #expect(agyFresh.command.contains("--output-format json"))
+    #expect(agyFresh.command.contains("--dangerously-skip-permissions"))
     let agyOut = """
     login noise
-    {"conversation_id":"conv-99","result":"<answer>\\nAgy ok\\n</answer>\\n<sources>\\n</sources>"}
+    {"conversation_id":"conv-99","status":"SUCCESS","result":"<answer>\\nAgy ok\\n</answer>\\n<sources>\\n</sources>"}
     """
-    let parsedAgy = AutoReplySessionCLI.parseOutput(agyOut, mode: .agyJSON, fallbackSessionID: nil)
+    let parsedAgy = try AutoReplySessionCLI.parseOutput(agyOut, mode: .agyJSON, fallbackSessionID: nil)
     #expect(parsedAgy.sessionID == "conv-99")
     #expect(Prompt.parseAutoAnswer(parsedAgy.text).body == "Agy ok")
+    #expect(throws: (any Error).self) {
+        _ = try AutoReplySessionCLI.parseOutput(#"{"id":"msg-1","status":"ERROR","message":"bad auth"}"#, mode: .agyJSON, fallbackSessionID: nil)
+    }
     let agyResume = AutoReplySessionCLI.invocation(
         toolID: "agy", binaryPath: "/Users/me/.local/bin/agy", fallbackCommand: "fallback", resumeSessionID: "conv-99"
     )
     #expect(agyResume.command.contains("--resume 'conv-99'"))
 
-    // 5. OpenCode JSONL
+    // 5. OpenCode JSONL + error detection (exit 0 error event must throw)
     let ocFresh = AutoReplySessionCLI.invocation(
         toolID: "opencode", binaryPath: "/Users/me/.opencode/bin/opencode", fallbackCommand: "fallback", resumeSessionID: nil
     )
@@ -581,9 +601,15 @@ private final class ChangeFlag: @unchecked Sendable {
     {"type":"step_start","sessionID":"ses_abc123"}
     {"type":"text","sessionID":"ses_abc123","part":{"type":"text","text":"<answer>\\nOpenCode ok\\n</answer>\\n<sources>\\n</sources>"}}
     """
-    let parsedOC = AutoReplySessionCLI.parseOutput(ocOut, mode: .openCodeJSONL, fallbackSessionID: nil)
+    let parsedOC = try AutoReplySessionCLI.parseOutput(ocOut, mode: .openCodeJSONL, fallbackSessionID: nil)
     #expect(parsedOC.sessionID == "ses_abc123")
     #expect(Prompt.parseAutoAnswer(parsedOC.text).body == "OpenCode ok")
+    #expect(throws: (any Error).self) {
+        _ = try AutoReplySessionCLI.parseOutput(
+            #"{"type":"error","sessionID":"ses_err","error":{"name":"UnknownError","data":{"message":"unknown certificate verification error"}}}"#,
+            mode: .openCodeJSONL, fallbackSessionID: nil
+        )
+    }
     let ocResume = AutoReplySessionCLI.invocation(
         toolID: "opencode", binaryPath: "/Users/me/.opencode/bin/opencode", fallbackCommand: "fallback", resumeSessionID: "ses_abc123"
     )
@@ -771,5 +797,144 @@ private final class ChangeFlag: @unchecked Sendable {
         #expect(try await pair2.a.core.contacts().isEmpty)
         #expect(try await PeerClient.exchange(address: aAddr, fingerprint: pair2.a.fingerprint,
                                               path: "/v1/directory", token: bobToken).1 == 401)
+    }
+}
+
+@Test func autoReplyDoesNotHangOnGrandchildHoldingFD() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, _ in
+        let pidFile = pair.dir.appendingPathComponent("sleep.pid")
+        let cmd = """
+        sleep 600 &
+        echo $! > '\(pidFile.path)'
+        cat >/dev/null
+        printf '<answer>\\nFast\\n</answer>\\n<sources>\\n</sources>\\n'
+        """
+        await pair.a.setAutoReply(command: cmd)
+        let out = try await pair.b.ask(contactID: alice, sessionID: "s-bg", project: "main", question: "Background child?")
+        let incoming = try #require(try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).first)
+        _ = try await pair.a.core.decide(requestID: incoming.id, .allowOnce, channel: .gui)
+        await pair.a.scheduleAutoReplies()
+        try await until { try await pair.b.core.request(out.id).status == .sent }
+        #expect(try await pair.b.core.outgoingReply(out.id)?.body == "Fast")
+
+        let pidText = try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let sleepPID = try #require(Int32(pidText))
+        try await until { kill(sleepPID, 0) != 0 }
+    }
+}
+
+@Test func autoReplyFreeQuestionAutoAIWithoutFolderUsesFreeChatDir() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, _ in
+        let existing = try #require(try await pair.a.core.projects().first)
+        var unshared = existing
+        unshared.exposed = false
+        try await pair.a.core.upsertProject(unshared)
+
+        let dirCLI = LocalAITool(
+            id: "dir-cli", title: "Dir CLI", binaryPath: "/bin/sh",
+            command: #"cat >/dev/null; printf '<answer>\nDIR=%s\n</answer>\n<sources>\n</sources>\n' "$(basename "$(pwd)")""#
+        )
+        await pair.a.setDetectedTools([dirCLI])
+        await pair.a.setReplyDefaults(ReplyDefaults(toolID: "dir-cli", folderPath: nil, permission: .autoAI))
+
+        let out = try await pair.b.ask(contactID: alice, sessionID: "s-free", project: "", question: "Who are you?")
+        try await until { try await pair.b.core.request(out.id).status == .sent }
+        let reply = try #require(try await pair.b.core.outgoingReply(out.id))
+        #expect(reply.body.contains("DIR=free-chat"))
+    }
+}
+
+@Test func threadFollowUpAutoApprovesAfterInitialApproval() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, _ in
+        let fakeTool = LocalAITool(
+            id: "fake-cli", title: "Fake CLI", binaryPath: "/bin/sh",
+            command: #"cat >/dev/null; printf '<answer>\nThread ok\n</answer>\n<sources>\n</sources>\n'"#
+        )
+        await pair.a.setDetectedTools([fakeTool])
+        await pair.a.setReplyDefaults(ReplyDefaults(
+            toolID: "fake-cli", folderPath: nil, permission: .askEvery, autoApproveThreadFollowUps: true
+        ))
+
+        let t1 = try await pair.b.core.createThread(contactID: alice, title: "Topic 1", project: "", id: "thread-follow-1")
+        let q1 = try await pair.b.ask(contactID: alice, sessionID: "s1", project: "", question: "First?", threadID: t1.id)
+        try await until { try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).count == 1 }
+        let in1 = try #require(try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).first)
+        _ = try await pair.a.core.decide(
+            requestID: in1.id, .allowOnce, channel: .gui, folderPath: pair.dir.path, aiTool: "fake-cli"
+        )
+        await pair.a.scheduleAutoReplies()
+        try await until { try await pair.b.core.request(q1.id).status == .sent }
+
+        // Follow-up in the same thread auto-approves even under .askEvery!
+        let q2 = try await pair.b.ask(contactID: alice, sessionID: "s2", project: "", question: "Follow-up?", threadID: t1.id)
+        try await until { try await pair.b.core.request(q2.id).status == .sent }
+
+        // A different thread still awaits owner approval.
+        let t2 = try await pair.b.core.createThread(contactID: alice, title: "Topic 2", project: "", id: "thread-follow-2")
+        let q3 = try await pair.b.ask(contactID: alice, sessionID: "s3", project: "", question: "Other topic?", threadID: t2.id)
+        try await until { try await pair.b.core.request(q3.id).status == .awaitingApproval }
+    }
+}
+
+@Test func missingAutoReplyToolRecordsExplicitError() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, _ in
+        let out = try await pair.b.ask(contactID: alice, sessionID: "s-miss", project: "main", question: "Missing tool?")
+        try await until { try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).count == 1 }
+        let incoming = try #require(try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).first)
+        _ = try await pair.a.core.decide(
+            requestID: incoming.id, .allowOnce, channel: .gui, folderPath: pair.dir.path, aiTool: "nonexistent-cli"
+        )
+        await pair.a.scheduleAutoReplies()
+        try await until { await pair.a.autoReply.errors[incoming.id] != nil }
+        #expect(await pair.a.autoReply.errors[incoming.id]?.contains("未找到") == true)
+        _ = out
+    }
+}
+
+@Test func realCLIFallbackChainRecoversFromFailingPrimaryTool() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, _ in
+        let binDir = pair.dir.appendingPathComponent("fallback-bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        let fakeClaude = binDir.appendingPathComponent("claude")
+        let claudeScript = """
+        #!/bin/sh
+        echo '{"type":"result","is_error":true,"result":"Not logged in"}'
+        exit 1
+        """
+        try Data(claudeScript.utf8).write(to: fakeClaude)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeClaude.path)
+
+        let fakeCodex = binDir.appendingPathComponent("codex")
+        let codexScript = """
+        #!/bin/sh
+        cat >/dev/null
+        printf '%s\\n' '{"type":"thread.started","thread_id":"codex-fb-1"}'
+        printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"<answer>\\nFallback ok\\n</answer>\\n<sources>\\n</sources>"}}'
+        """
+        try Data(codexScript.utf8).write(to: fakeCodex)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCodex.path)
+
+        let claudeTool = LocalAITool(
+            id: "claude", title: "Claude Code", binaryPath: fakeClaude.path,
+            command: AutoReplySessionCLI.invocation(toolID: "claude", binaryPath: fakeClaude.path, fallbackCommand: "claude", resumeSessionID: nil).command
+        )
+        let codexTool = LocalAITool(
+            id: "codex", title: "Codex", binaryPath: fakeCodex.path,
+            command: AutoReplySessionCLI.invocation(toolID: "codex", binaryPath: fakeCodex.path, fallbackCommand: "codex", resumeSessionID: nil).command
+        )
+        await pair.a.setDetectedTools([claudeTool, codexTool])
+        await pair.a.setReplyDefaults(ReplyDefaults(toolID: "claude", folderPath: pair.dir.path, permission: .autoAI))
+
+        let thread = try await pair.b.core.createThread(contactID: alice, title: "Fallback", project: "main", id: "thread-fb-1")
+        let out = try await pair.b.ask(contactID: alice, sessionID: "s-fb", project: "main", question: "Fallback test?", threadID: thread.id)
+        try await until { try await pair.b.core.request(out.id).status == .sent }
+        #expect(try await pair.b.core.outgoingReply(out.id)?.body == "Fallback ok")
+        #expect(try await pair.a.core.thread(thread.id).aiTool == "codex")
     }
 }

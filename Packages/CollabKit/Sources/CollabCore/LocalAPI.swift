@@ -269,8 +269,11 @@ public enum Prompt {
 
     /// Structured context copied from a received reply so the owner can paste it straight into their own AI to keep working.
     public static func handoffToAI(from contactName: String, project: String, question: String,
-                                   answer: String, sources: [SourceRef]) -> String {
+                                   answer: String, sources: [SourceRef],
+                                   threadID: String? = nil, includeMCPHint: Bool = false) -> String {
         let projectLine = project.isEmpty ? "" : "\n项目：\(project)"
+        let cleanThreadID = threadID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let threadLine = cleanThreadID.isEmpty ? "" : "\n话题 ID：\(cleanThreadID)"
         let sourcesBlock: String
         if sources.isEmpty {
             sourcesBlock = ""
@@ -278,14 +281,20 @@ public enum Prompt {
             let list = sources.map { "- \($0.formatted)" }.joined(separator: "\n")
             sourcesBlock = "\n\n参考来源：\n\(list)"
         }
+        let mcpHint: String
+        if includeMCPHint && !cleanThreadID.isEmpty {
+            mcpHint = "\n\n（如需继续向 \(contactName) 追问，可调用 collab MCP 的 ask，传入 contact=\"\(contactName)\"、thread_id=\"\(cleanThreadID)\"，再用 get_reply 获取回复；完整对话可用 get_thread 查看。）"
+        } else {
+            mcpHint = ""
+        }
         return """
-        以下是我向同事 \(contactName) 询问并收到的最新回复，请结合这份信息继续当前工作：\(projectLine)
+        以下是我向同事 \(contactName) 询问并收到的最新回复，请结合这份信息继续当前工作：\(projectLine)\(threadLine)
 
         【我的提问】
         \(question)
 
         【\(contactName) 的回复】
-        \(answer)\(sourcesBlock)
+        \(answer)\(sourcesBlock)\(mcpHint)
         """
     }
 

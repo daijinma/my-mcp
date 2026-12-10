@@ -278,7 +278,12 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         if let legacy = UserDefaults.standard.string(forKey: autoReplyKey), !legacy.isEmpty {
             return ReplyDefaults(toolID: legacy, folderPath: nil, permission: .askEvery)
         }
-        return ReplyDefaults(toolID: availableTools.first?.id, folderPath: nil, permission: .askEvery)
+        return ReplyDefaults(
+            toolID: availableTools.first?.id,
+            folderPath: nil,
+            permission: .autoAI,
+            autoApproveThreadFollowUps: true
+        )
     }
 
     private func saveReplyDefaults(_ defaults: ReplyDefaults) {
@@ -476,9 +481,8 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
     private func copyPrompt(for requestID: String) async throws {
         let node = try requireNode()
         let request = try await node.core.request(requestID)
-        let folder = request.folderPath.flatMap { $0.isEmpty ? nil : $0 }
-            ?? model.projects.first(where: { $0.name == request.project })?.path
-        guard let folder else { return }
+        let thread: ConversationThread? = if let tid = request.threadID { try? await node.core.thread(tid) } else { nil }
+        guard let folder = try await node.resolveFolder(for: request, thread: thread) else { return }
         let history = try await node.core.history(contactID: request.contactID, before: requestID)
         let prompt = Prompt.answer(request: request, from: model.contactName(request.contactID), projectPath: folder,
                                    history: history)

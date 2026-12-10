@@ -1,29 +1,34 @@
 import CollabCore
+import Darwin
 import Foundation
+import OSLog
+
+private let autoReplyLogger = Logger(subsystem: "MyMCP", category: "AutoReply")
 
 /// Owner-chosen local AI CLI that answers allowed requests by itself (design §0 "auto reply").
-/// The question reaches the command only on stdin, never through the shell command line.
+/// The question reaches the command through a `0600` temp file (`COLLAB_PROMPT_FILE`), never through the shell command line.
 public enum AutoReplyPreset: String, CaseIterable, Sendable {
     case claude, codex
 
     public var title: String { self == .claude ? "Claude Code" : "Codex" }
-    /// Read-only modes: no shell, no edits, no web.
+    /// Read-only modes: no shell edits, no file writes, no web.
     public var command: String {
         switch self {
         case .claude: Self.claudeCommand("claude")
-        case .codex: "codex exec --sandbox read-only --skip-git-repo-check -"
+        case .codex: #"codex exec --sandbox read-only --skip-git-repo-check --json -c 'approval_policy="never"' -"#
         }
     }
 
     static func claudeCommand(_ binary: String) -> String {
-        #"\#(binary) -p --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task""#
+        AutoReplySessionCLI.scopedCommand(binaryPath: binary, args: AutoReplySessionCLI.claudeArgs(sessionFlag: nil))
     }
 }
 
 /// Output wire format used by a local AI CLI invocation so AutoReply can extract both the answer text
-/// and the native CLI session ID (e.g. Codex JSONL `thread_id`, agy JSON `conversation_id`, OpenCode `sessionID`).
+/// and the native CLI session ID (e.g. Claude JSON `session_id`, Codex JSONL `thread_id`, agy JSON `conversation_id`, OpenCode `sessionID`).
 public enum AutoReplyOutputMode: Sendable, Equatable {
     case plainText
+    case claudeJSON
     case codexJSONL
     case agyJSON
     case openCodeJSONL
@@ -57,6 +62,11 @@ public enum AutoReplySessionCLI {
         return nil
     }
 
+    static func claudeArgs(sessionFlag: String?) -> String {
+        let sessionPart = sessionFlag.map { " \($0)" } ?? ""
+        return #"-p\#(sessionPart) --output-format json --permission-mode dontAsk --allowedTools "Read,Grep,Glob,Bash(git log:*),Bash(git show:*),Bash(git diff:*),Bash(git status:*),Bash(ls:*),Bash(rg:*)" --disallowedTools "Edit,Write,NotebookEdit,WebFetch,WebSearch,Task""#
+    }
+
     public static func invocation(
         toolID: String?,
         binaryPath: String?,
@@ -77,20 +87,19 @@ public enum AutoReplySessionCLI {
         case .claude:
             let sid = resuming ?? freshSessionUUID
             let sessionFlag = resuming != nil ? "--resume \(shellQuote(sid))" : "--session-id \(shellQuote(sid))"
-            let args = #"-p \#(sessionFlag) --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task""#
             return AutoReplyInvocation(
-                command: scopedCommand(binaryPath: binary, args: args),
-                outputMode: .plainText, preassignedSessionID: sid, isResume: resuming != nil
+                command: scopedCommand(binaryPath: binary, args: claudeArgs(sessionFlag: sessionFlag)),
+                outputMode: .claudeJSON, preassignedSessionID: sid, isResume: resuming != nil
             )
         case .codex:
             if let sid = resuming {
-                let args = #"exec resume --skip-git-repo-check --json -c 'sandbox_mode="read-only"' \#(shellQuote(sid)) -"#
+                let args = #"exec resume --skip-git-repo-check --json -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' \#(shellQuote(sid)) -"#
                 return AutoReplyInvocation(
                     command: scopedCommand(binaryPath: binary, args: args),
                     outputMode: .codexJSONL, preassignedSessionID: sid, isResume: true
                 )
             } else {
-                let args = "exec --sandbox read-only --skip-git-repo-check --json -"
+                let args = #"exec --sandbox read-only --skip-git-repo-check --json -c 'approval_policy="never"' -"#
                 return AutoReplyInvocation(
                     command: scopedCommand(binaryPath: binary, args: args),
                     outputMode: .codexJSONL, preassignedSessionID: nil, isResume: false
@@ -106,13 +115,13 @@ public enum AutoReplySessionCLI {
             )
         case .agy:
             if let sid = resuming {
-                let args = #"--mode plan --resume \#(shellQuote(sid)) --output-format json -p="$__collab_prompt""#
+                let args = #"--mode plan --dangerously-skip-permissions --resume \#(shellQuote(sid)) --output-format json -p="$__collab_prompt""#
                 return AutoReplyInvocation(
                     command: stdinVarCommand(binaryPath: binary, args: args),
                     outputMode: .agyJSON, preassignedSessionID: sid, isResume: true
                 )
             } else {
-                let args = #"--mode plan --output-format json -p="$__collab_prompt""#
+                let args = #"--mode plan --dangerously-skip-permissions --output-format json -p="$__collab_prompt""#
                 return AutoReplyInvocation(
                     command: stdinVarCommand(binaryPath: binary, args: args),
                     outputMode: .agyJSON, preassignedSessionID: nil, isResume: false
@@ -136,59 +145,126 @@ public enum AutoReplySessionCLI {
     }
 
     /// Parses raw stdout according to `outputMode`, extracting the model's answer text (which may contain `<answer>`/`<sources>`)
-    /// and the resolved native CLI session ID (if reported).
+    /// and the resolved native CLI session ID (if reported). Throws when structured CLI output signals an error or missing answer.
     public static func parseOutput(
         _ stdout: String, mode: AutoReplyOutputMode, fallbackSessionID: String?
-    ) -> (text: String, sessionID: String?) {
+    ) throws -> (text: String, sessionID: String?) {
         switch mode {
         case .plainText:
             return (stdout, fallbackSessionID)
+        case .claudeJSON:
+            var sessionID = fallbackSessionID
+            var foundJSON = false
+            var parsedResult: String?
+            var errorDetail: String?
+            let candidates = [stdout.trimmingCharacters(in: .whitespacesAndNewlines)]
+                + stdout.split(whereSeparator: \.isNewline).reversed().map { $0.trimmingCharacters(in: .whitespaces) }
+            for candidate in candidates where candidate.hasPrefix("{") {
+                guard let obj = decodeObject(candidate) else { continue }
+                foundJSON = true
+                if let sid = firstString(in: obj, keys: ["session_id", "sessionId"]) {
+                    sessionID = sid
+                }
+                let isErr = (obj["is_error"] as? Bool) == true
+                let subtype = (obj["subtype"] as? String)?.lowercased() ?? ""
+                if isErr || subtype.contains("error") {
+                    errorDetail = firstString(in: obj, keys: ["result", "message"])
+                        ?? extractErrorMessage(from: obj["error"])
+                        ?? "Claude 执行出错"
+                    break
+                }
+                if let res = firstString(in: obj, keys: ["result", "response", "text", "output", "content"]) {
+                    parsedResult = res
+                    break
+                }
+            }
+            if let errorDetail {
+                throw AutoReplyRunner.Failure(errorDetail)
+            }
+            if foundJSON {
+                guard let parsedResult, !parsedResult.isEmpty else {
+                    throw AutoReplyRunner.Failure("Claude 未返回有效回答")
+                }
+                return (parsedResult, sessionID)
+            }
+            return (stdout, sessionID)
         case .codexJSONL:
             var sessionID = fallbackSessionID
             var lastText: String?
+            var errorMessage: String?
             for line in stdout.split(whereSeparator: \.isNewline) {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 guard trimmed.hasPrefix("{"), let obj = decodeObject(trimmed) else { continue }
                 if let tid = firstString(in: obj, keys: ["thread_id", "session_id"]) {
                     sessionID = tid
                 }
-                if let item = obj["item"] as? [String: Any] {
+                let eventType = (obj["type"] as? String)?.lowercased()
+                if eventType == "error" || eventType == "turn.failed" {
+                    errorMessage = firstString(in: obj, keys: ["message"])
+                        ?? extractErrorMessage(from: obj["error"])
+                        ?? errorMessage
+                }
+                if let item = obj["item"] as? [String: Any], (item["type"] as? String) == "agent_message" {
                     if let text = item["text"] as? String, !text.isEmpty {
-                        if (item["type"] as? String) == "agent_message" || lastText == nil {
-                            lastText = text
-                        }
+                        lastText = text
                     } else if let content = item["content"] as? [[String: Any]] {
                         let joined = content.compactMap { $0["text"] as? String }.joined()
                         if !joined.isEmpty { lastText = joined }
                     }
                 }
             }
-            return (lastText ?? stdout, sessionID)
+            if let lastText {
+                return (lastText, sessionID)
+            }
+            throw AutoReplyRunner.Failure(errorMessage ?? "Codex 未返回有效回答")
         case .agyJSON:
             var sessionID = fallbackSessionID
             var extractedText: String?
+            var errorDetail: String?
             let candidates = [stdout.trimmingCharacters(in: .whitespacesAndNewlines)]
                 + stdout.split(whereSeparator: \.isNewline).reversed().map { $0.trimmingCharacters(in: .whitespaces) }
             for candidate in candidates where candidate.hasPrefix("{") {
                 guard let obj = decodeObject(candidate) else { continue }
-                if let sid = firstString(in: obj, keys: ["conversation_id", "conversationId", "session_id", "sessionId", "id"]) {
+                if let sid = firstString(in: obj, keys: ["conversation_id", "conversationId", "session_id", "sessionId"]) {
                     sessionID = sid
                 }
-                if let text = firstString(in: obj, keys: ["result", "response", "text", "output", "content", "message"]) {
+                let isErr = (obj["is_error"] as? Bool) == true
+                let subtype = (obj["subtype"] as? String)?.lowercased() ?? ""
+                let status = (obj["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let hasBadStatus = !status.isEmpty && status.uppercased() != "SUCCESS"
+                if isErr || subtype.hasPrefix("error") || obj["error"] != nil || hasBadStatus {
+                    errorDetail = extractErrorMessage(from: obj["error"])
+                        ?? firstString(in: obj, keys: ["message", "result", "response", "text"])
+                        ?? (hasBadStatus ? "Antigravity 状态异常：\(status)" : "Antigravity 执行出错")
+                    break
+                }
+                if let text = firstString(in: obj, keys: ["result", "response", "text", "output", "content"]) {
                     extractedText = text
                     break
                 }
             }
-            return (extractedText ?? stdout, sessionID)
+            if let errorDetail {
+                throw AutoReplyRunner.Failure(errorDetail)
+            }
+            if let extractedText {
+                return (extractedText, sessionID)
+            }
+            throw AutoReplyRunner.Failure("Antigravity 未返回有效回答")
         case .openCodeJSONL:
             var sessionID = fallbackSessionID
             var textChunks: [String] = []
             var fallbackMessage: String?
+            var errorMessage: String?
             for line in stdout.split(whereSeparator: \.isNewline) {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 guard trimmed.hasPrefix("{"), let obj = decodeObject(trimmed) else { continue }
                 if let sid = firstString(in: obj, keys: ["sessionID", "session_id", "sessionId"]) {
                     sessionID = sid
+                }
+                if (obj["type"] as? String)?.lowercased() == "error" {
+                    errorMessage = extractErrorMessage(from: obj["error"])
+                        ?? firstString(in: obj, keys: ["message", "text"])
+                        ?? "OpenCode 执行出错"
                 }
                 if let part = obj["part"] as? [String: Any] {
                     if let sid = firstString(in: part, keys: ["sessionID", "session_id", "sessionId"]) {
@@ -207,9 +283,41 @@ public enum AutoReplySessionCLI {
                     }
                 }
             }
-            let combined = textChunks.isEmpty ? (fallbackMessage ?? stdout) : textChunks.joined()
-            return (combined, sessionID)
+            if !textChunks.isEmpty {
+                return (textChunks.joined(), sessionID)
+            }
+            if let errorMessage {
+                throw AutoReplyRunner.Failure(errorMessage)
+            }
+            if let fallbackMessage {
+                return (fallbackMessage, sessionID)
+            }
+            throw AutoReplyRunner.Failure("OpenCode 未返回有效回答")
         }
+    }
+
+    static func isJSONObject(_ s: String) -> Bool {
+        decodeObject(s) != nil
+    }
+
+    private static func extractErrorMessage(from value: Any?) -> String? {
+        if let str = value as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let dict = value as? [String: Any] {
+            if let msg = firstString(in: dict, keys: ["message", "detail", "error"]) {
+                return msg
+            }
+            if let data = dict["data"] as? [String: Any],
+               let msg = firstString(in: data, keys: ["message", "detail", "error"]) {
+                return msg
+            }
+            if let name = firstString(in: dict, keys: ["name"]) {
+                return name
+            }
+        }
+        return nil
     }
 
     private static func decodeObject(_ s: String) -> [String: Any]? {
@@ -253,7 +361,7 @@ public enum AutoReplyDiscovery {
     private static let claudeVariantPattern = try! NSRegularExpression(pattern: #"^claude\d+$"#)
 
     /// Detects locally installed AI CLI tools from the user's login shell PATH and common binary locations.
-    public static func detectLocalTools(shell: [String] = ["/bin/zsh", "-ilc"]) -> [LocalAITool] {
+    public static func detectLocalTools(shell: [String] = ["/bin/zsh", "-lc"]) -> [LocalAITool] {
         let dirs = searchDirectories(shell: shell)
         var seen: [String: String] = [:] // tool name -> full path
         let fm = FileManager.default
@@ -279,10 +387,16 @@ public enum AutoReplyDiscovery {
             }
         }
 
+        func builtCommand(id: String, path: String) -> String {
+            AutoReplySessionCLI.invocation(
+                toolID: id, binaryPath: path, fallbackCommand: path, resumeSessionID: nil
+            ).command
+        }
+
         var tools: [LocalAITool] = []
         if let path = seen["claude"] {
             tools.append(LocalAITool(id: "claude", title: "Claude Code", binaryPath: path,
-                                     command: scopedCommand(binaryPath: path, args: claudeReadOnlyArgs)))
+                                     command: builtCommand(id: "claude", path: path)))
         }
         let claudeVariants = seen.keys.filter(matchesClaudeVariant).sorted { lhs, rhs in
             let lNum = Int(lhs.dropFirst(6)) ?? 0
@@ -292,44 +406,26 @@ public enum AutoReplyDiscovery {
         for variant in claudeVariants {
             if let path = seen[variant] {
                 tools.append(LocalAITool(id: variant, title: "Claude Code (\(variant))", binaryPath: path,
-                                         command: scopedCommand(binaryPath: path, args: claudeReadOnlyArgs)))
+                                         command: builtCommand(id: variant, path: path)))
             }
         }
         if let path = seen["codex"] {
             tools.append(LocalAITool(id: "codex", title: "Codex", binaryPath: path,
-                                     command: scopedCommand(binaryPath: path, args: "exec --sandbox read-only --skip-git-repo-check -")))
+                                     command: builtCommand(id: "codex", path: path)))
         }
         if let path = seen["gemini"] {
             tools.append(LocalAITool(id: "gemini", title: "Gemini CLI", binaryPath: path,
-                                     command: scopedCommand(binaryPath: path, args: #"--approval-mode plan --skip-trust -p """#)))
+                                     command: builtCommand(id: "gemini", path: path)))
         }
         if let path = seen["agy"] {
             tools.append(LocalAITool(id: "agy", title: "Antigravity (agy)", binaryPath: path,
-                                     command: stdinVarCommand(binaryPath: path, args: #"--mode plan -p="$__collab_prompt""#)))
+                                     command: builtCommand(id: "agy", path: path)))
         }
         if let path = seen["opencode"] {
             tools.append(LocalAITool(id: "opencode", title: "OpenCode", binaryPath: path,
-                                     command: stdinVarCommand(binaryPath: path, args: #"run --pure "$__collab_prompt""#)))
+                                     command: builtCommand(id: "opencode", path: path)))
         }
         return tools
-    }
-
-    private static let claudeReadOnlyArgs = #"-p --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task""#
-
-    private static func shellQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    private static func scopedCommand(binaryPath: String, args: String) -> String {
-        let binDir = (binaryPath as NSString).deletingLastPathComponent
-        return "PATH=\(shellQuote(binDir)):\"$PATH\" \(shellQuote(binaryPath)) \(args)"
-    }
-
-    /// Reads stdin into `$__collab_prompt` first and closes stdin on the child CLI so flag-based CLIs (agy, opencode)
-    /// receive the prompt safely without shell re-evaluation or hanging on open stdin.
-    private static func stdinVarCommand(binaryPath: String, args: String) -> String {
-        let binDir = (binaryPath as NSString).deletingLastPathComponent
-        return #"__collab_prompt="$(cat)"; PATH="# + shellQuote(binDir) + #":"$PATH" "# + shellQuote(binaryPath) + " " + args + " </dev/null"
     }
 
     static func matchesClaudeVariant(_ name: String) -> Bool {
@@ -356,7 +452,11 @@ public enum AutoReplyDiscovery {
                 add(String(part))
             }
         }
-        for fallback in ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.opencode/bin", "/usr/bin"] {
+        for fallback in [
+            "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.opencode/bin",
+            "~/.volta/bin", "~/.bun/bin", "~/.asdf/shims", "~/.local/share/mise/shims",
+            "~/.npm-global/bin", "/usr/bin"
+        ] {
             add(fallback)
         }
         // Check NVM node bin directories in case GUI launch didn't inherit nvm PATH.
@@ -370,14 +470,30 @@ public enum AutoReplyDiscovery {
     }
 
     private static func readShellPATH(shell: [String]) -> String? {
-        guard !shell.isEmpty else { return nil }
+        guard let exe = shell.first, !exe.isEmpty else { return nil }
+        let outURL = try? AutoReplyRunner.createPrivateTempFile(prefix: "mymcp-path", suffix: ".out")
+        defer { if let outURL { try? FileManager.default.removeItem(at: outURL) } }
+
+        let command: String
+        let args: [String]
+        if (exe as NSString).lastPathComponent == "zsh" {
+            command = #"[ -f ~/.zshrc ] && source ~/.zshrc >/dev/null 2>&1 </dev/null || true; printf '__COLLAB_PATH__=%s\n' "$PATH""#
+            args = ["-lc", command]
+        } else {
+            command = #"printf '__COLLAB_PATH__=%s\n' "$PATH""#
+            args = Array(shell.dropFirst()) + [command]
+        }
+
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: shell[0])
-        process.arguments = Array(shell.dropFirst()) + [#"printf '__COLLAB_PATH__=%s\n' "$PATH""#]
-        let out = Pipe()
-        process.standardOutput = out
-        process.standardError = Pipe()
-        process.standardInput = Pipe()
+        process.executableURL = URL(fileURLWithPath: exe)
+        process.arguments = args
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        if let outURL, let outHandle = try? FileHandle(forWritingTo: outURL) {
+            process.standardOutput = outHandle
+        } else {
+            process.standardOutput = FileHandle.nullDevice
+        }
         do { try process.run() } catch { return nil }
         let deadline = Date().addingTimeInterval(3)
         while process.isRunning && Date() < deadline {
@@ -385,9 +501,11 @@ public enum AutoReplyDiscovery {
         }
         if process.isRunning {
             process.terminate()
+            Thread.sleep(forTimeInterval: 0.1)
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
             return nil
         }
-        let data = (try? out.fileHandleForReading.readToEnd()) ?? Data()
+        guard let outURL, let data = try? Data(contentsOf: outURL) else { return nil }
         let text = String(decoding: data, as: UTF8.self)
         for line in text.split(whereSeparator: \.isNewline).reversed() {
             if line.hasPrefix("__COLLAB_PATH__=") {
@@ -405,12 +523,16 @@ public struct AutoReplyState: Sendable, Equatable {
 }
 
 extension NodeHost {
-    /// Scans the host machine for installed AI CLIs and caches them.
+    /// Scans the host machine for installed AI CLIs and caches them off-actor.
     @discardableResult
-    public func refreshDetectedTools() -> [LocalAITool] {
-        detectedTools = AutoReplyDiscovery.detectLocalTools(shell: config.autoReplyShell)
+    public func refreshDetectedTools() async -> [LocalAITool] {
+        let shell = config.autoReplyShell
+        let tools = await Task.detached(priority: .utility) {
+            AutoReplyDiscovery.detectLocalTools(shell: shell)
+        }.value
+        detectedTools = tools
         changed()
-        return detectedTools
+        return tools
     }
 
     /// Test hook / manual override for available local AI tools.
@@ -517,11 +639,10 @@ extension NodeHost {
         if let found = detectedTools.first(where: { $0.id == toolID }) {
             return found.command
         }
-        if let preset = AutoReplyPreset(rawValue: toolID) {
-            return preset.command
-        }
-        if AutoReplyDiscovery.matchesClaudeVariant(toolID) {
-            return AutoReplyPreset.claudeCommand(toolID)
+        if AutoReplySessionCLI.family(forToolID: toolID, binaryPath: nil) != nil {
+            return AutoReplySessionCLI.invocation(
+                toolID: toolID, binaryPath: nil, fallbackCommand: toolID, resumeSessionID: nil
+            ).command
         }
         return nil
     }
@@ -555,7 +676,8 @@ extension NodeHost {
 
     /// Answers allowed (processing) requests one at a time. Safe to call often; a second call while busy is a no-op.
     /// Reuses each thread's native local AI CLI session when available, automatically falling back to a fresh
-    /// session seeded with thread history if resume fails or tool/folder changed.
+    /// session seeded with thread history if resume fails or tool/folder changed; also falls back across other
+    /// detected built-in CLI tools if the primary fresh run fails with a non-cancel/non-timeout error.
     public func scheduleAutoReplies() {
         guard autoReplyTask == nil, isRunning else { return }
         autoReplyTask = Task { await drainAutoReplies() }
@@ -565,93 +687,101 @@ extension NodeHost {
         defer { autoReplyTask = nil }
         while isRunning,
               let allowed = try? await core.allowedIncoming(),
-              let next = allowed.first(where: { autoReplyErrors[$0.id] == nil && resolveAutoReplyTarget(for: $0) != nil }),
-              let target = resolveAutoReplyTarget(for: next) {
+              let next = allowed.first(where: { autoReplyErrors[$0.id] == nil && $0.aiTool != "manual" }) {
+            guard let target = resolveAutoReplyTarget(for: next) else {
+                let explicitTool = next.aiTool?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let defaultTool = replyDefaults.toolID?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let missingTool = (explicitTool?.isEmpty == false ? explicitTool : nil)
+                    ?? (defaultTool?.isEmpty == false && defaultTool != "manual" ? defaultTool : nil)
+                guard let missingTool else { break }
+                autoReplyErrors[next.id] = "未找到可用的 AI 工具（\(missingTool)），请切换 AI 工具或手动回复"
+                autoReplyLogger.error("Missing AI tool \(missingTool, privacy: .private) for request \(next.id, privacy: .private)")
+                changed()
+                continue
+            }
+
             autoReplyRunning.insert(next.id)
             changed()
             do {
-                let cwd: String
-                if let folder = next.folderPath, !folder.isEmpty {
-                    cwd = folder
-                } else if let project = try await core.projects().first(where: { $0.name == next.project }) {
-                    cwd = project.path
-                } else {
+                let contact = try await contact(next.contactID)
+                let thread: ConversationThread? = if let tid = next.threadID { try? await core.thread(tid) } else { nil }
+                guard let cwd = try await resolveFolder(for: next, thread: thread) else {
                     throw AutoReplyRunner.Failure("未指定文件夹位置")
                 }
                 var isDir: ObjCBool = false
                 guard FileManager.default.fileExists(atPath: cwd, isDirectory: &isDir), isDir.boolValue else {
                     throw AutoReplyRunner.Failure("文件夹不存在：\(cwd)")
                 }
-                let contact = try await contact(next.contactID)
-                let thread: ConversationThread? = if let tid = next.threadID { try? await core.thread(tid) } else { nil }
 
-                let canResumeNative = AutoReplySessionCLI.family(forToolID: target.toolID, binaryPath: target.binaryPath) != nil
-                    && thread?.aiSessionID != nil
-                    && thread?.aiTool == target.toolID
-                    && thread?.folderPath == cwd
-
+                var usedToolID = target.toolID
                 let result: (body: String, sources: [SourceRef], sessionID: String?)
-                if canResumeNative, let existingSessionID = thread?.aiSessionID {
-                    do {
-                        let delta = try await core.history(
-                            contactID: next.contactID, before: next.id, after: thread?.aiSessionSyncedAt
-                        )
-                        let followUpPrompt = Prompt.autoFollowUp(
-                            request: next, from: contact.displayName, projectPath: cwd, deltaHistory: delta
-                        )
-                        let inv = AutoReplySessionCLI.invocation(
-                            toolID: target.toolID, binaryPath: target.binaryPath,
-                            fallbackCommand: target.fallbackCommand, resumeSessionID: existingSessionID
-                        )
-                        result = try await executeAutoReply(
-                            requestID: next.id, threadID: next.threadID, invocation: inv,
-                            cwd: cwd, prompt: followUpPrompt
-                        )
-                    } catch {
-                        // Do not silently retry if the owner explicitly stopped or reassigned this run.
+                do {
+                    result = try await runTargetWithSessionFallback(
+                        request: next, contactName: contact.displayName,
+                        thread: thread, target: target, cwd: cwd
+                    )
+                } catch {
+                    if autoReplyStopped.contains(next.id) || autoReplyRestart.contains(next.id) {
+                        throw error
+                    }
+                    if let failure = error as? AutoReplyRunner.Failure, failure.isTimeout || failure.isCancelled {
+                        throw error
+                    }
+                    let isBuiltInFamily = AutoReplySessionCLI.family(
+                        forToolID: target.toolID, binaryPath: target.binaryPath
+                    ) != nil
+                    let alternates = isBuiltInFamily ? detectedTools.filter { alt in
+                        alt.id != target.toolID &&
+                        AutoReplySessionCLI.family(forToolID: alt.id, binaryPath: alt.binaryPath) != nil
+                    } : []
+                    guard !alternates.isEmpty else { throw error }
+
+                    var fallbackResult: (body: String, sources: [SourceRef], sessionID: String?)?
+                    var lastError: Error = error
+                    for alt in alternates {
                         if autoReplyStopped.contains(next.id) || autoReplyRestart.contains(next.id) {
-                            throw error
+                            throw lastError
                         }
-                        // Fallback: reset stale native session and start fresh with full thread history.
-                        if let tid = next.threadID {
-                            try? await core.resetThreadSession(tid)
+                        autoReplyLogger.warning("Primary tool \(target.toolID ?? "unknown", privacy: .private) failed (\(String(describing: lastError), privacy: .private)); falling back to \(alt.id, privacy: .private)")
+                        do {
+                            let fullHistory = try await core.history(contactID: next.contactID, before: next.id)
+                            let freshPrompt = Prompt.autoAnswer(
+                                request: next, from: contact.displayName, projectPath: cwd, history: fullHistory
+                            )
+                            let altInv = AutoReplySessionCLI.invocation(
+                                toolID: alt.id, binaryPath: alt.binaryPath,
+                                fallbackCommand: alt.command, resumeSessionID: nil
+                            )
+                            fallbackResult = try await executeAutoReply(
+                                requestID: next.id, threadID: next.threadID, invocation: altInv,
+                                cwd: cwd, prompt: freshPrompt
+                            )
+                            usedToolID = alt.id
+                            break
+                        } catch {
+                            lastError = error
+                            if autoReplyStopped.contains(next.id) || autoReplyRestart.contains(next.id) {
+                                throw error
+                            }
+                            if let failure = error as? AutoReplyRunner.Failure, failure.isTimeout || failure.isCancelled {
+                                throw error
+                            }
                         }
-                        let fullHistory = try await core.history(contactID: next.contactID, before: next.id)
-                        let freshPrompt = Prompt.autoAnswer(
-                            request: next, from: contact.displayName, projectPath: cwd, history: fullHistory
-                        )
-                        let freshInv = AutoReplySessionCLI.invocation(
-                            toolID: target.toolID, binaryPath: target.binaryPath,
-                            fallbackCommand: target.fallbackCommand, resumeSessionID: nil
-                        )
-                        result = try await executeAutoReply(
-                            requestID: next.id, threadID: next.threadID, invocation: freshInv,
-                            cwd: cwd, prompt: freshPrompt
+                    }
+                    guard let succeeded = fallbackResult else { throw lastError }
+                    result = succeeded
+                }
+
+                if isRunning && !autoReplyStopped.contains(next.id) {
+                    _ = try await core.answer(
+                        requestID: next.id, body: result.body, sources: result.sources, author: .executor
+                    )
+                    if let tid = next.threadID {
+                        try? await core.updateThreadSession(
+                            threadID: tid, folderPath: cwd, aiTool: usedToolID,
+                            aiSessionID: result.sessionID, syncedAt: next.createdAt
                         )
                     }
-                } else {
-                    let fullHistory = try await core.history(contactID: next.contactID, before: next.id)
-                    let freshPrompt = Prompt.autoAnswer(
-                        request: next, from: contact.displayName, projectPath: cwd, history: fullHistory
-                    )
-                    let freshInv = AutoReplySessionCLI.invocation(
-                        toolID: target.toolID, binaryPath: target.binaryPath,
-                        fallbackCommand: target.fallbackCommand, resumeSessionID: nil
-                    )
-                    result = try await executeAutoReply(
-                        requestID: next.id, threadID: next.threadID, invocation: freshInv,
-                        cwd: cwd, prompt: freshPrompt
-                    )
-                }
-
-                if let tid = next.threadID {
-                    try? await core.updateThreadSession(
-                        threadID: tid, folderPath: cwd, aiTool: target.toolID,
-                        aiSessionID: result.sessionID, syncedAt: next.createdAt
-                    )
-                }
-                if isRunning && !autoReplyStopped.contains(next.id) {
-                    _ = try? await core.answer(requestID: next.id, body: result.body, sources: result.sources, author: .executor)
                 }
                 autoReplyStopped.remove(next.id)
             } catch {
@@ -666,13 +796,69 @@ extension NodeHost {
                 } else if autoReplyStopped.remove(next.id) != nil {
                     autoReplyErrors[next.id] = "已停止，可切换 AI 工具后重试"
                 } else {
-                    autoReplyErrors[next.id] = (error as? AutoReplyRunner.Failure)?.message ?? String(describing: error)
+                    let msg = (error as? AutoReplyRunner.Failure)?.message ?? error.localizedDescription
+                    autoReplyErrors[next.id] = msg
+                    autoReplyLogger.error("Auto-reply failed for \(next.id, privacy: .private): \(msg, privacy: .private)")
                 }
             }
             autoReplyCancel[next.id] = nil
             autoReplyRunning.remove(next.id)
             changed()
         }
+    }
+
+    private func runTargetWithSessionFallback(
+        request: Request,
+        contactName: String,
+        thread: ConversationThread?,
+        target: (toolID: String?, binaryPath: String?, fallbackCommand: String),
+        cwd: String
+    ) async throws -> (body: String, sources: [SourceRef], sessionID: String?) {
+        let canResumeNative = AutoReplySessionCLI.family(forToolID: target.toolID, binaryPath: target.binaryPath) != nil
+            && thread?.aiSessionID != nil
+            && thread?.aiTool == target.toolID
+            && thread?.folderPath == cwd
+
+        if canResumeNative, let existingSessionID = thread?.aiSessionID {
+            do {
+                let delta = try await core.history(
+                    contactID: request.contactID, before: request.id, after: thread?.aiSessionSyncedAt
+                )
+                let followUpPrompt = Prompt.autoFollowUp(
+                    request: request, from: contactName, projectPath: cwd, deltaHistory: delta
+                )
+                let inv = AutoReplySessionCLI.invocation(
+                    toolID: target.toolID, binaryPath: target.binaryPath,
+                    fallbackCommand: target.fallbackCommand, resumeSessionID: existingSessionID
+                )
+                return try await executeAutoReply(
+                    requestID: request.id, threadID: request.threadID, invocation: inv,
+                    cwd: cwd, prompt: followUpPrompt
+                )
+            } catch {
+                // Do not silently retry if the owner explicitly stopped or reassigned this run.
+                if autoReplyStopped.contains(request.id) || autoReplyRestart.contains(request.id) {
+                    throw error
+                }
+                // Fallback: reset stale native session and start fresh with full thread history.
+                if let tid = request.threadID {
+                    try? await core.resetThreadSession(tid)
+                }
+            }
+        }
+
+        let fullHistory = try await core.history(contactID: request.contactID, before: request.id)
+        let freshPrompt = Prompt.autoAnswer(
+            request: request, from: contactName, projectPath: cwd, history: fullHistory
+        )
+        let freshInv = AutoReplySessionCLI.invocation(
+            toolID: target.toolID, binaryPath: target.binaryPath,
+            fallbackCommand: target.fallbackCommand, resumeSessionID: nil
+        )
+        return try await executeAutoReply(
+            requestID: request.id, threadID: request.threadID, invocation: freshInv,
+            cwd: cwd, prompt: freshPrompt
+        )
     }
 
     private func executeAutoReply(
@@ -689,11 +875,14 @@ extension NodeHost {
                 Task { await self?.registerAutoReplyCancel(requestID, cancel) }
             }
         )
-        let parsed = AutoReplySessionCLI.parseOutput(
+        let parsed = try AutoReplySessionCLI.parseOutput(
             rawOutput, mode: invocation.outputMode, fallbackSessionID: invocation.preassignedSessionID
         )
         let (body, sources) = Prompt.parseAutoAnswer(parsed.text)
         guard !body.isEmpty else { throw AutoReplyRunner.Failure("AI 没有给出回答") }
+        if !parsed.text.contains("<answer>") && body.hasPrefix("{") && AutoReplySessionCLI.isJSONObject(body) {
+            throw AutoReplyRunner.Failure("AI 输出格式异常：\(String(body.prefix(300)))")
+        }
         return (body, sources, parsed.sessionID)
     }
 
@@ -707,71 +896,229 @@ extension NodeHost {
 }
 
 enum AutoReplyRunner {
-    struct Failure: Error { let message: String; init(_ m: String) { message = m } }
+    struct Failure: Error {
+        let message: String
+        let isTimeout: Bool
+        let isCancelled: Bool
 
-    private static func terminateProcessTree(_ process: Process) {
-        guard process.isRunning else { return }
-        let pid = process.processIdentifier
-        if pid > 0 {
-            let pkill = Process()
-            pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-            pkill.arguments = ["-TERM", "-P", String(pid)]
-            pkill.standardOutput = FileHandle.nullDevice
-            pkill.standardError = FileHandle.nullDevice
-            try? pkill.run()
-            pkill.waitUntilExit()
+        init(_ m: String, isTimeout: Bool = false, isCancelled: Bool = false) {
+            self.message = m
+            self.isTimeout = isTimeout
+            self.isCancelled = isCancelled
         }
-        if process.isRunning {
-            process.terminate()
+    }
+
+    static func createPrivateTempFile(prefix: String, suffix: String, initialData: Data? = nil) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+        let url = dir.appendingPathComponent("\(prefix)-\(UUID().uuidString.lowercased())\(suffix)")
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else {
+            throw Failure("无法创建临时文件：\(String(cString: strerror(errno)))")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        if let initialData, !initialData.isEmpty {
+            try handle.write(contentsOf: initialData)
+        }
+        try handle.close()
+        return url
+    }
+
+    private final class ProcessGroupController: @unchecked Sendable {
+        let pid: pid_t
+        private let lock = NSLock()
+        private var _cancelled = false
+        private var _timedOut = false
+        private var _exited = false
+        private var _terminating = false
+
+        init(pid: pid_t) { self.pid = pid }
+
+        var isCancelled: Bool { lock.withLock { _cancelled } }
+        var isTimedOut: Bool { lock.withLock { _timedOut } }
+
+        func markExited() {
+            lock.withLock { _exited = true }
+        }
+
+        func cancel() {
+            let shouldKill = lock.withLock {
+                _cancelled = true
+                guard !_terminating else { return false }
+                _terminating = true
+                return true
+            }
+            if shouldKill { terminateGroup() }
+        }
+
+        func timeout() {
+            let shouldKill = lock.withLock {
+                guard !_exited, !_terminating else { return false }
+                _timedOut = true
+                _terminating = true
+                return true
+            }
+            if shouldKill { terminateGroup() }
+        }
+
+        func sweepSurvivors() {
+            guard kill(-pid, 0) == 0 else { return }
+            kill(-pid, SIGTERM)
+            for _ in 0..<10 {
+                if kill(-pid, 0) != 0 { return }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if kill(-pid, 0) == 0 {
+                kill(-pid, SIGKILL)
+            }
+        }
+
+        private func terminateGroup() {
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                kill(-pid, SIGTERM)
+                for _ in 0..<40 {
+                    if kill(-pid, 0) != 0 { return }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                kill(-pid, SIGKILL)
+            }
         }
     }
 
     static func run(shell: [String], command: String, cwd: String, stdin: String, timeout: TimeInterval,
                     environment: [String: String] = [:],
                     onStart: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil) async throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: shell[0])
-        process.arguments = Array(shell.dropFirst()) + [command]
-        process.currentDirectoryURL = URL(fileURLWithPath: cwd, isDirectory: true)
-        if !environment.isEmpty {
-            var env = ProcessInfo.processInfo.environment
-            for (k, v) in environment { env[k] = v }
-            process.environment = env
+        guard let exe = shell.first, !exe.isEmpty else {
+            throw Failure("未配置执行 shell")
         }
-        let input = Pipe(), output = Pipe(), errors = Pipe()
-        process.standardInput = input
-        process.standardOutput = output
-        process.standardError = errors
-        do { try process.run() } catch { throw Failure("无法启动命令：\(error.localizedDescription)") }
-        let running = process
+        let promptURL = try createPrivateTempFile(prefix: "mymcp-prompt", suffix: ".txt", initialData: Data(stdin.utf8))
+        let outURL = try createPrivateTempFile(prefix: "mymcp-out", suffix: ".log")
+        let errURL = try createPrivateTempFile(prefix: "mymcp-err", suffix: ".log")
+        defer {
+            try? FileManager.default.removeItem(at: promptURL)
+            try? FileManager.default.removeItem(at: outURL)
+            try? FileManager.default.removeItem(at: errURL)
+        }
+
+        let wrappedCommand: String
+        if (exe as NSString).lastPathComponent == "zsh" {
+            wrappedCommand = """
+            [ -f ~/.zshrc ] && source ~/.zshrc >/dev/null 2>&1 </dev/null || true
+            {
+            \(command)
+            } < "$COLLAB_PROMPT_FILE"
+            """
+        } else {
+            wrappedCommand = """
+            {
+            \(command)
+            } < "$COLLAB_PROMPT_FILE"
+            """
+        }
+
+        let shellFlags = (exe as NSString).lastPathComponent == "zsh" ? ["-lc"] : Array(shell.dropFirst())
+        let argvStrings = [exe] + shellFlags + [wrappedCommand]
+        var argv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        defer { for ptr in argv { if let ptr { free(ptr) } } }
+
+        var envMap = ProcessInfo.processInfo.environment
+        for (k, v) in environment { envMap[k] = v }
+        envMap["COLLAB_PROMPT_FILE"] = promptURL.path
+        let envStrings = envMap.map { "\($0.key)=\($0.value)" }
+        var envp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
+        defer { for ptr in envp { if let ptr { free(ptr) } } }
+
+        var fileActions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, outURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, errURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        let chdirErr: Int32
+        if #available(macOS 26, *) {
+            chdirErr = posix_spawn_file_actions_addchdir(&fileActions, cwd)
+        } else {
+            chdirErr = posix_spawn_file_actions_addchdir_np(&fileActions, cwd)
+        }
+        guard chdirErr == 0 else {
+            throw Failure("无法切换目录：\(String(cString: strerror(chdirErr)))")
+        }
+
+        var spawnAttr: posix_spawnattr_t?
+        posix_spawnattr_init(&spawnAttr)
+        defer { posix_spawnattr_destroy(&spawnAttr) }
+        posix_spawnattr_setflags(&spawnAttr, Int16(POSIX_SPAWN_SETPGROUP))
+        posix_spawnattr_setpgroup(&spawnAttr, 0)
+
+        var pid: pid_t = 0
+        let spawnResult = posix_spawn(&pid, exe, &fileActions, &spawnAttr, &argv, &envp)
+        guard spawnResult == 0, pid > 0 else {
+            throw Failure("无法启动命令：\(String(cString: strerror(spawnResult)))")
+        }
+
+        let controller = ProcessGroupController(pid: pid)
         onStart?({
-            terminateProcessTree(running)
+            controller.cancel()
         })
-        let out = Task.detached { (try? output.fileHandleForReading.readToEnd()) ?? Data() }
-        let err = Task.detached { (try? errors.fileHandleForReading.readToEnd()) ?? Data() }
-        try? input.fileHandleForWriting.write(contentsOf: Data(stdin.utf8))
-        try? input.fileHandleForWriting.close()
         let killer = Task.detached {
-            try? await Task.sleep(for: .seconds(timeout))
-            terminateProcessTree(running)
+            do {
+                try await Task.sleep(for: .seconds(timeout))
+                guard !Task.isCancelled else { return }
+                controller.timeout()
+            } catch {
+                return
+            }
         }
-        let stdout = await out.value, stderr = await err.value
-        process.waitUntilExit()
+
+        let childPID = pid
+        let waitStatus: Int32 = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var status: Int32 = 0
+                while waitpid(childPID, &status, 0) < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                controller.markExited()
+                continuation.resume(returning: status)
+            }
+        }
         killer.cancel()
-        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-            if process.terminationReason == .uncaughtSignal { throw Failure("已终止或超时（\(Int(timeout)) 秒）") }
-            let errTail = String(decoding: stderr, as: UTF8.self)
-                .split(whereSeparator: \.isNewline)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .last(where: { !$0.isEmpty }) ?? ""
-            let outTail = String(decoding: stdout, as: UTF8.self)
-                .split(whereSeparator: \.isNewline)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .last(where: { !$0.isEmpty }) ?? ""
-            let detail = errTail.isEmpty ? outTail : errTail
-            throw Failure("命令退出码 \(process.terminationStatus)\(detail.isEmpty ? "" : "：" + String(detail.prefix(200)))")
+        controller.sweepSurvivors()
+
+        let stdout = (try? String(decoding: Data(contentsOf: outURL), as: UTF8.self)) ?? ""
+        let stderr = (try? String(decoding: Data(contentsOf: errURL), as: UTF8.self)) ?? ""
+
+        let exitedNormally = (waitStatus & 0x7f) == 0
+        let exitCode = (waitStatus >> 8) & 0xff
+        if exitedNormally && exitCode == 0 {
+            return stdout
         }
-        return String(decoding: stdout, as: UTF8.self)
+
+        let tailLines = (stderr + "\n" + stdout)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .suffix(20)
+        let fullTail = String(tailLines.joined(separator: "\n").suffix(2048))
+        autoReplyLogger.error("Command failed (exit=\(exitCode), timeout=\(controller.isTimedOut), cancelled=\(controller.isCancelled)): \(fullTail, privacy: .private)")
+
+        if controller.isTimedOut {
+            throw Failure("自动回复超时（\(Int(timeout)) 秒）", isTimeout: true)
+        }
+        if controller.isCancelled {
+            throw Failure("已停止，可切换 AI 工具后重试", isCancelled: true)
+        }
+
+        let errLines = stderr.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let outLines = stdout.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let primaryTail = (errLines.isEmpty ? outLines : errLines).suffix(5).joined(separator: " | ")
+        let excerpt = primaryTail.isEmpty ? "" : "：" + String(primaryTail.prefix(300))
+
+        if exitedNormally {
+            throw Failure("命令退出码 \(exitCode)\(excerpt)")
+        } else {
+            let sig = waitStatus & 0x7f
+            throw Failure("命令异常终止（信号 \(sig)）\(excerpt)")
+        }
     }
 }
 

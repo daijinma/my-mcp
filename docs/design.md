@@ -1,7 +1,13 @@
 # MyMCP (Collab Inbox) — Design
 
-Version: 1.5.0 · Date: 2026-12-10 · Status: Draft
+Version: 1.6.0 · Date: 2026-12-10 · Status: Draft
 Product name: **MyMCP** (`MyMCP.app`). Former working name 协作信箱 / `CollabInbox`.
+
+## 0e. Revision 1.6
+
+- **Intranet permission relaxation.** Fresh installs default to `.autoAI` with `autoApproveThreadFollowUps: true`; under `.askEvery`, follow-up questions in an already-approved thread auto-approve using the thread's bound tool & folder (toggleable in Settings). Free questions (`project == ""`) fall back to an isolated `0700` `dataDir/free-chat` directory (never `$HOME`) and can be approved in the GUI without forcing a folder selection. `.once` grants and requests refresh `approvalTTL` at approval time.
+- **Auto-reply reliability & CLI hardening.** Rewrote `AutoReplyRunner.run` to use `posix_spawn` with an independent process group (`POSIX_SPAWN_SETPGROUP`), `0600` temp files (`COLLAB_PROMPT_FILE` / stdout / stderr), `/dev/null` stdin, and non-interactive `/bin/zsh -lc` sourcing `~/.zshrc` quietly — eliminating grandchild pipe-EOF hangs and SIGPIPE hazards, and sweeping surviving process-group descendants on exit/cancel/timeout. Hardened `AutoReplySessionCLI.parseOutput` with strict JSON/JSONL error detection for Claude (`--output-format json --permission-mode dontAsk` + read-only `git`/`ls`/`rg` allowlist), Codex (`-c 'approval_policy="never"'`), Antigravity (`--mode plan --dangerously-skip-permissions`), and OpenCode. Added explicit missing-tool error reporting, runtime CLI fallback across detected built-in tools, `MyMCP/AutoReply` `OSLog` diagnostics, and off-actor `refreshDetectedTools()`.
+- **MCP & handoff ergonomics.** `Prompt.handoffToAI` now includes `thread_id` and MCP continuation guidance when MCP clients are installed; `get_reply` default `wait_seconds` reduced from 60s to 30s with clearer `ask`/`get_reply` descriptions.
 
 ## 0d. Revision 1.5
 

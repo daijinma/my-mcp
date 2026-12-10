@@ -32,7 +32,7 @@ struct CollabMCP: Sendable {
         ),
         tool(
             "ask",
-            "Ask a teammate through MyMCP. `project` is optional (omit or pass empty string for a general question). Pass thread_id from a previous ask or list_threads to continue in the same fixed session on both sides; omit thread_id to start a new topic. Call get_reply for the answer.",
+            "Ask a teammate through MyMCP. `project` is optional (omit or pass empty string for a general question). Pass `thread_id` from a previous `ask` or `list_threads` to continue in the same fixed session on both sides — omitting `thread_id` always starts a NEW topic thread. Call `get_reply` for the answer.",
             properties: [
                 "contact": string,
                 "project": ["type": "string", "description": "Optional shared project name. Omit or pass empty string for a general question."],
@@ -44,10 +44,10 @@ struct CollabMCP: Sendable {
         ),
         tool(
             "get_reply",
-            "Wait for a reply. queued means undelivered, awaitingApproval or received means awaiting approval, processing or draftReady means in progress, and held means awaiting owner review. Call again for a non-final status.",
+            "Wait for a reply. queued = undelivered, awaitingApproval/received = waiting for human approval (can take hours; stop polling and inform the user if still awaitingApproval), processing/draftReady = in progress, held = awaiting owner review, failed/expired = retry by calling ask again with the same thread_id.",
             properties: [
                 "request_id": string,
-                "wait_seconds": ["type": "integer", "minimum": 0, "maximum": 120, "default": 60]
+                "wait_seconds": ["type": "integer", "minimum": 0, "maximum": 120, "default": 30]
             ],
             required: ["request_id"]
         ),
@@ -162,7 +162,7 @@ struct CollabMCP: Sendable {
                 return try success(RequestResult(status: request.status, requestId: request.id, threadId: request.threadId))
             case "get_reply":
                 let id = try requiredString("request_id", in: args)
-                var wait = 60
+                var wait = 30
                 if let value = args["wait_seconds"] {
                     guard let seconds = value.intValue, (0...120).contains(seconds) else {
                         throw CLIError.usage("wait_seconds must be an integer from 0 to 120.")

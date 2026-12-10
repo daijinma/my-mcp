@@ -622,3 +622,25 @@ func sessionHoldsUnsafeDrafts(_ item: (String, [DraftFlag])) async throws {
     #expect(try await f.core.threads().isEmpty)
     #expect(try await f.core.requests(direction: nil, status: nil).isEmpty)
 }
+
+@Test func onceGrantRefreshesExpiryAtApprovalAndTracksThreadApproval() async throws {
+    var config = CoreConfig()
+    config.approvalTTL = 60
+    let fixture = try await Fixture(config: config)
+    let thread = try await fixture.core.createThread(contactID: fixture.peer.id, title: "T", project: fixture.project.name)
+    let incoming = try await fixture.core.receive(
+        contactID: fixture.peer.id, sessionID: "s1", project: fixture.project.name,
+        question: "Late approval?", threadID: thread.id
+    )
+    #expect(try await fixture.core.hasApprovedIncoming(contactID: fixture.peer.id, threadID: thread.id) == false)
+
+    // Approve 55s after creation, then answer 10s later (past original createdAt + 60s): should still send cleanly.
+    fixture.clock.advance(55)
+    let decided = try await fixture.core.decide(
+        requestID: incoming.id, .allowOnce, channel: .gui, folderPath: fixture.project.path, aiTool: "agy"
+    )
+    #expect(try await fixture.core.hasApprovedIncoming(contactID: fixture.peer.id, threadID: thread.id) == true)
+    fixture.clock.advance(10)
+    let sent = try await fixture.deliver(decided)
+    #expect(sent.status == .sent)
+}
