@@ -469,6 +469,35 @@ extension NodeHost {
         changed()
     }
 
+    /// Cancels any active or queued auto-reply runs for revoked/cancelled/deleted requests without recording an error.
+    public func cancelAutoReplies(for requestIDs: [String]) {
+        guard !requestIDs.isEmpty else { return }
+        for id in requestIDs {
+            autoReplyRestart.remove(id)
+            autoReplyStopped.insert(id)
+            autoReplyErrors[id] = nil
+            autoReplyCancel[id]?()
+        }
+        changed()
+    }
+
+    /// Terminates all active auto-reply subprocesses and waits for the worker loop during node shutdown.
+    func stopAllAutoReplies() async {
+        for id in autoReplyRunning {
+            autoReplyStopped.insert(id)
+        }
+        autoReplyRestart.removeAll()
+        let cancels = Array(autoReplyCancel.values)
+        for cancel in cancels { cancel() }
+        let task = autoReplyTask
+        task?.cancel()
+        await task?.value
+        autoReplyTask = nil
+        autoReplyRunning.removeAll()
+        autoReplyCancel.removeAll()
+        autoReplyStopped.removeAll()
+    }
+
     /// Switches the AI tool and/or folder on a processing request (terminating any stuck run) and retries immediately.
     public func retryAutoReply(_ requestID: String, folderPath: String?, aiTool: String?) async throws {
         autoReplyStopped.remove(requestID)
@@ -621,9 +650,18 @@ extension NodeHost {
                         aiSessionID: result.sessionID, syncedAt: next.createdAt
                     )
                 }
-                _ = try? await core.answer(requestID: next.id, body: result.body, sources: result.sources, author: .executor)
+                if isRunning && !autoReplyStopped.contains(next.id) {
+                    _ = try? await core.answer(requestID: next.id, body: result.body, sources: result.sources, author: .executor)
+                }
+                autoReplyStopped.remove(next.id)
             } catch {
-                if autoReplyRestart.remove(next.id) != nil {
+                let currentStatus = try? await core.request(next.id).status
+                let isDoneOrMissing = !isRunning || currentStatus == nil || currentStatus?.isTerminal == true
+                if isDoneOrMissing {
+                    autoReplyRestart.remove(next.id)
+                    autoReplyStopped.remove(next.id)
+                    autoReplyErrors[next.id] = nil
+                } else if autoReplyRestart.remove(next.id) != nil {
                     autoReplyErrors[next.id] = nil
                 } else if autoReplyStopped.remove(next.id) != nil {
                     autoReplyErrors[next.id] = "已停止，可切换 AI 工具后重试"
@@ -660,12 +698,33 @@ extension NodeHost {
     }
 
     private func registerAutoReplyCancel(_ requestID: String, _ cancel: @escaping @Sendable () -> Void) {
+        if !isRunning || autoReplyStopped.contains(requestID) {
+            cancel()
+            return
+        }
         autoReplyCancel[requestID] = cancel
     }
 }
 
 enum AutoReplyRunner {
     struct Failure: Error { let message: String; init(_ m: String) { message = m } }
+
+    private static func terminateProcessTree(_ process: Process) {
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        if pid > 0 {
+            let pkill = Process()
+            pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            pkill.arguments = ["-TERM", "-P", String(pid)]
+            pkill.standardOutput = FileHandle.nullDevice
+            pkill.standardError = FileHandle.nullDevice
+            try? pkill.run()
+            pkill.waitUntilExit()
+        }
+        if process.isRunning {
+            process.terminate()
+        }
+    }
 
     static func run(shell: [String], command: String, cwd: String, stdin: String, timeout: TimeInterval,
                     environment: [String: String] = [:],
@@ -686,7 +745,7 @@ enum AutoReplyRunner {
         do { try process.run() } catch { throw Failure("无法启动命令：\(error.localizedDescription)") }
         let running = process
         onStart?({
-            if running.isRunning { running.terminate() }
+            terminateProcessTree(running)
         })
         let out = Task.detached { (try? output.fileHandleForReading.readToEnd()) ?? Data() }
         let err = Task.detached { (try? errors.fileHandleForReading.readToEnd()) ?? Data() }
@@ -694,7 +753,7 @@ enum AutoReplyRunner {
         try? input.fileHandleForWriting.close()
         let killer = Task.detached {
             try? await Task.sleep(for: .seconds(timeout))
-            if running.isRunning { running.terminate() }
+            terminateProcessTree(running)
         }
         let stdout = await out.value, stderr = await err.value
         process.waitUntilExit()

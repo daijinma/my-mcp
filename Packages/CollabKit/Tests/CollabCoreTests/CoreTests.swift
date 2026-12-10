@@ -572,3 +572,53 @@ func sessionHoldsUnsafeDrafts(_ item: (String, [DraftFlag])) async throws {
     #expect(cleared.alias == nil)
     #expect(cleared.displayName == "Peer")
 }
+
+@Test func deleteProjectAndBlockDeleteUnblockContact() async throws {
+    let f = try await Fixture()
+    // 1. Delete project
+    try await f.core.deleteProject(f.project.id)
+    #expect(try await f.core.projects().isEmpty)
+    await #expect(throws: CollabError.notFound) {
+        try await f.core.deleteProject(f.project.id)
+    }
+
+    // 2. Re-add project and create threads, requests, drafts, replies, grants, topic for contact
+    try await f.core.upsertProject(f.project)
+    let thread = try await f.core.createThread(contactID: f.peer.id, title: "T", project: f.project.name)
+    let sentReq = try await f.core.receive(contactID: f.peer.id, sessionID: "s1", project: f.project.name,
+                                           question: "Q1", threadID: thread.id)
+    _ = try await f.core.decide(requestID: sentReq.id, .allowAlways, channel: .gui)
+    _ = try await f.core.answer(requestID: sentReq.id, body: "A1", sources: [], author: .executor)
+
+    let activeReq = try await f.core.receive(contactID: f.peer.id, sessionID: "s2", project: f.project.name,
+                                             question: "Q2", threadID: thread.id)
+    #expect(activeReq.status == .processing)
+    _ = try await f.core.createOutgoing(contactID: f.peer.id, sessionID: "gui", project: f.project.name, question: "Out?")
+    try await f.core.startNewTopic(contactID: f.peer.id)
+
+    // Block contact: revokes grants & non-terminal incoming requests, rejects re-add
+    let blockedRevoked = try await f.core.blockContact(f.peer.id)
+    #expect(blockedRevoked == [activeReq.id])
+    #expect(try await f.core.request(activeReq.id).status == .revoked)
+    #expect(try await f.core.activeGrants().isEmpty)
+    #expect(try await f.core.contacts().first(where: { $0.id == f.peer.id })?.status == .blocked)
+    await #expect(throws: CollabError.notPaired) {
+        try await f.core.receiveFriendRequest(name: "Peer", address: "localhost:3000", fingerprint: f.peer.nodeID)
+    }
+
+    // Unblock contact: deletes blocked row & clears stale data so they can pair again
+    try await f.core.unblockContact(f.peer.id)
+    #expect(try await f.core.contacts().isEmpty)
+    let readded = try await f.core.receiveFriendRequest(name: "Peer", address: "localhost:3000", fingerprint: f.peer.nodeID)
+    #expect(readded.status == .pending)
+    _ = try await f.core.acceptFriend(readded.id)
+
+    // Delete active contact with threads/grants/requests/drafts/replies without FK errors
+    let r2 = try await f.core.receive(contactID: readded.id, sessionID: "s3", project: f.project.name, question: "Q3")
+    _ = try await f.core.decide(requestID: r2.id, .allowOnce, channel: .gui)
+    let deletedRevoked = try await f.core.deleteContact(readded.id)
+    #expect(deletedRevoked == [r2.id])
+    #expect(try await f.core.contacts().isEmpty)
+    #expect(try await f.core.threads().isEmpty)
+    #expect(try await f.core.requests(direction: nil, status: nil).isEmpty)
+}

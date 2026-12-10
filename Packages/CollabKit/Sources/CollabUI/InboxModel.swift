@@ -26,8 +26,9 @@ public struct InboxActions {
     public var renameThread: (_ threadID: String, _ title: String) -> Void = { _, _ in }
     /// Clear the bound local AI CLI session on a thread (messages stay; next turn starts a fresh CLI session with history).
     public var resetThreadSession: (_ threadID: String) -> Void = { _ in }
-    /// Archive (hide) a thread.
+    /// Archive (hide) or unarchive (restore) a thread.
     public var archiveThread: (_ threadID: String) -> Void = { _ in }
+    public var unarchiveThread: (_ threadID: String) -> Void = { _ in }
     /// The owner has seen this friend's conversation: clear its unread replies.
     public var markRead: (_ contactID: String) -> Void = { _ in }
     /// The owner has seen a specific thread: clear unread replies in that thread.
@@ -42,6 +43,8 @@ public struct InboxActions {
     public var ask: (_ contactID: String, _ project: String, _ question: String) -> Void = { _, _, _ in }
     /// Ask a friend inside a specific persistent thread.
     public var askInThread: (_ contactID: String, _ threadID: String?, _ project: String, _ question: String) -> Void = { _, _, _, _ in }
+    /// Cancel a pending/processing outgoing question.
+    public var cancelOutgoing: (_ requestID: String) -> Void = { _ in }
     /// "claude" / "codex" / nil (off): local AI CLI that answers allowed requests by itself.
     public var setAutoReply: (_ preset: String?) -> Void = { _ in }
     public var retryAutoReply: (_ requestID: String) -> Void = { _ in }
@@ -70,13 +73,19 @@ public struct InboxActions {
 
     public var acceptFriend: (_ contactID: String) -> Void = { _ in }
     public var rejectFriend: (_ contactID: String) -> Void = { _ in }      // also cancels my own `requested` entry
+    public var deleteFriend: (_ contactID: String) -> Void = { _ in }      // removes contact & local history
+    public var blockFriend: (_ contactID: String) -> Void = { _ in }
+    public var unblockFriend: (_ contactID: String) -> Void = { _ in }
     public var setContactAlias: (_ contactID: String, _ alias: String?) -> Void = { _, _ in }
     public var addNearby: (_ peer: NearbyPeer) -> Void = { _ in }
     public var addFriendLink: (_ link: String) -> Void = { _ in }          // collabinbox://add?...
     public var myFriendLink: () -> String = { "" }
 
     public var addProject: () -> Void = {}                                  // app shows NSOpenPanel
+    public var updateProject: (_ project: Project) -> Void = { _ in }
+    public var deleteProject: (_ projectID: String) -> Void = { _ in }
     public var setProjectExposed: (_ projectID: String, _ exposed: Bool) -> Void = { _, _ in }
+    public var saveNetworkSettings: (_ settings: NetworkSettings) -> Void = { _ in }
     public var setServiceRunning: (_ running: Bool) -> Void = { _ in }
     public var setLaunchAtLogin: (_ on: Bool) -> Void = { _ in }
     public var quit: () -> Void = {}
@@ -132,6 +141,7 @@ public final class InboxModel {
     public var autoReplyErrors: [String: String] = [:]
     public var availableAITools: [LocalAITool] = []
     public var replyDefaults = ReplyDefaults()
+    public var networkSettings = NetworkSettings()
     public var mcpClients: [MCPClientStatus] = []
     public var collabBinaryPath = ""
     /// Active persistent conversation threads across all friends, most recently updated first.

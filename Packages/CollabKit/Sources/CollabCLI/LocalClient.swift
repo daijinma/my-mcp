@@ -54,10 +54,13 @@ struct LocalClient: Sendable {
         try await send("/contacts")
     }
 
-    func threads(contact: String? = nil) async throws -> LocalResponse<[LocalAPI.ThreadInfo]> {
+    func threads(contact: String? = nil, includeArchived: Bool = false) async throws -> LocalResponse<[LocalAPI.ThreadInfo]> {
         var query: [URLQueryItem] = []
         if let contact, !contact.isEmpty {
             query.append(URLQueryItem(name: "contact", value: contact))
+        }
+        if includeArchived {
+            query.append(URLQueryItem(name: "include_archived", value: "1"))
         }
         return try await send("/threads", queryItems: query)
     }
@@ -82,8 +85,12 @@ struct LocalClient: Sendable {
         try await send("/incoming")
     }
 
-    func outgoing() async throws -> LocalResponse<[LocalAPI.RequestInfo]> {
-        try await send("/outgoing")
+    func outgoing(contact: String? = nil) async throws -> LocalResponse<[LocalAPI.RequestInfo]> {
+        var query: [URLQueryItem] = []
+        if let contact, !contact.isEmpty {
+            query.append(URLQueryItem(name: "contact", value: contact))
+        }
+        return try await send("/outgoing", queryItems: query)
     }
 
     func reply(_ id: String, _ body: LocalAPI.ReplyBody) async throws -> LocalResponse<LocalAPI.RequestInfo> {

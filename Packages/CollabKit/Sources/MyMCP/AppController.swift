@@ -13,6 +13,7 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
 
     private let logger = Logger(subsystem: "MyMCP", category: "App")
     private var node: NodeHost?
+    private var launchOptions: LaunchOptions?
     private var cachedFriendLink = ""
     private var mainWindow: NSWindow?
     private var refreshTimer: Timer?
@@ -34,19 +35,31 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
     private var seenHeld: Set<String> = []
     private var seenFailures: Set<String> = []      // auto-reply errors already announced (cleared when the error goes)
 
+    private struct LaunchOptions {
+        var dataDir: URL
+        var nameOverride: String?
+        var portOverride: Int?
+        var hostOverride: String?
+        var allowedOverrides: [String]?
+    }
+
     private enum AppError: Error {
         case invalidArguments
         case nodeUnavailable
         case invalidFriendLink
         case projectNotFound
+        case duplicateProjectName
+        case invalidNetworkSettings(String)
         case loginNeedsApproval
 
         var message: String {
             switch self {
-            case .invalidArguments: "启动参数无效，请检查 --data-dir、--port 和 --name。"
+            case .invalidArguments: "启动参数无效，请检查 --data-dir、--port、--name、--host 和 --allow。"
             case .nodeUnavailable: "协作服务尚未就绪。"
             case .invalidFriendLink: "好友链接无效。"
             case .projectNotFound: "找不到该项目。"
+            case .duplicateProjectName: "已有同名共享目录，请换一个名称。"
+            case .invalidNetworkSettings(let detail): detail
             case .loginNeedsApproval: "请在系统设置中允许登录时启动。"
             }
         }
@@ -150,14 +163,20 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
         }
     }
 
-    private static func configuration(
+    private static var defaultSystemName: String {
+        let userName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        return userName.isEmpty ? ProcessInfo.processInfo.hostName : userName
+    }
+
+    private static func parseLaunchOptions(
         _ arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment
-    ) throws -> NodeConfig {
+    ) throws -> LaunchOptions {
         var dataDir = environment["COLLAB_DATA_DIR"].flatMap { $0.isEmpty ? nil : $0 }
             ?? "~/Library/Application Support/CollabInbox"
-        let userName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
-        var name = userName.isEmpty ? ProcessInfo.processInfo.hostName : userName
-        var port = 7443
+        var nameOverride: String?
+        var portOverride: Int?
+        var hostOverride: String?
+        var allowedOverrides: [String]?
         var args = arguments.makeIterator()
         var seen: Set<String> = []
 
@@ -168,24 +187,74 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
             }
             switch option {
             case "--data-dir": dataDir = value
-            case "--name": name = value
+            case "--name": nameOverride = value
             case "--port":
                 guard let parsed = Int(value), (0...65535).contains(parsed) else { throw AppError.invalidArguments }
-                port = parsed
+                portOverride = parsed
+            case "--host":
+                hostOverride = value
+            case "--allow":
+                let ranges = value.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                guard !ranges.isEmpty, ranges.allSatisfy(LAN.isValidCIDR) else { throw AppError.invalidArguments }
+                allowedOverrides = ranges
             default: throw AppError.invalidArguments
             }
         }
 
         let path = (dataDir as NSString).expandingTildeInPath
         let directory = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
-        var config = NodeConfig(dataDir: directory, name: name)
-        config.peerPort = port
+        return LaunchOptions(
+            dataDir: directory,
+            nameOverride: nameOverride,
+            portOverride: portOverride,
+            hostOverride: hostOverride,
+            allowedOverrides: allowedOverrides
+        )
+    }
+
+    /// Auto-reply preset, reply defaults & network settings per data dir, so test instances keep their own choice.
+    var autoReplyKey: String { "autoReply:" + (node?.config.dataDir.path ?? launchOptions?.dataDir.path ?? "") }
+    var replyDefaultsKey: String { "replyDefaults:" + (node?.config.dataDir.path ?? launchOptions?.dataDir.path ?? "") }
+    func networkSettingsKey(for dataDir: URL) -> String { "networkSettings:" + dataDir.path }
+
+    private func loadNetworkSettings(for dataDir: URL) -> NetworkSettings {
+        if let data = UserDefaults.standard.data(forKey: networkSettingsKey(for: dataDir)),
+           let decoded = try? LocalAPI.decoder.decode(NetworkSettings.self, from: data) {
+            return decoded
+        }
+        return NetworkSettings()
+    }
+
+    private func saveNetworkSettings(_ settings: NetworkSettings, for dataDir: URL) {
+        if let data = try? LocalAPI.encoder.encode(settings) {
+            UserDefaults.standard.set(data, forKey: networkSettingsKey(for: dataDir))
+        }
+    }
+
+    private func buildNodeConfig(options: LaunchOptions, saved: NetworkSettings) -> NodeConfig {
+        let resolvedName = options.nameOverride
+            ?? saved.nodeName.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            ?? Self.defaultSystemName
+        var config = NodeConfig(dataDir: options.dataDir, name: resolvedName)
+        config.peerPort = options.portOverride ?? saved.peerPort
+        config.advertisedHost = options.hostOverride
+            ?? saved.advertisedHost.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        if let overrideRanges = options.allowedOverrides, !overrideRanges.isEmpty {
+            config.allowedRanges = overrideRanges
+        } else if !saved.extraAllowedRanges.isEmpty {
+            config.allowedRanges = LAN.defaults + saved.extraAllowedRanges
+        }
         return config
     }
 
-    /// Auto-reply preset & reply defaults per data dir, so test instances keep their own choice.
-    var autoReplyKey: String { "autoReply:" + (node?.config.dataDir.path ?? "") }
-    var replyDefaultsKey: String { "replyDefaults:" + (node?.config.dataDir.path ?? "") }
+    private func effectiveNetworkSettings(options: LaunchOptions, saved: NetworkSettings) -> NetworkSettings {
+        NetworkSettings(
+            nodeName: options.nameOverride ?? saved.nodeName,
+            peerPort: options.portOverride ?? saved.peerPort,
+            extraAllowedRanges: options.allowedOverrides ?? saved.extraAllowedRanges,
+            advertisedHost: options.hostOverride ?? saved.advertisedHost
+        )
+    }
 
     private var isDefaultDataDir: Bool {
         let defaultPath = ("~/Library/Application Support/CollabInbox" as NSString).expandingTildeInPath
@@ -225,8 +294,14 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
     }
 
     private func startNode() async throws {
+        if launchOptions == nil {
+            launchOptions = try Self.parseLaunchOptions(Array(CommandLine.arguments.dropFirst()))
+        }
+        guard let options = launchOptions else { throw AppError.invalidArguments }
+        let savedNetwork = loadNetworkSettings(for: options.dataDir)
+        model.networkSettings = effectiveNetworkSettings(options: options, saved: savedNetwork)
         if node == nil {
-            let config = try Self.configuration(Array(CommandLine.arguments.dropFirst()))
+            let config = buildNodeConfig(options: options, saved: savedNetwork)
             model.myName = config.name
             node = try NodeHost(config: config, secrets: KeychainSecretStore(service: "CollabInbox " + config.dataDir.path))
         }
@@ -341,7 +416,7 @@ final class AppController: NSObject, NSApplicationDelegate, UNUserNotificationCe
             model.heldDrafts = heldDrafts
             model.sessions = sessions
             model.projects = projects
-            model.threads = try await core.threads()
+            model.threads = try await core.threads(includeArchived: true)
             model.topicStarts = try await core.topicStarts()
             if model.lastError == refreshError { model.lastError = nil }
             notifyNewItems(incoming: incoming, outgoing: outgoing, contacts: contacts)
@@ -506,6 +581,14 @@ extension AppController {
                 try await app.requireNode().core.archiveThread(threadID, archived: true)
             }
         }
+        actions.unarchiveThread = { [weak self] threadID in
+            self?.perform("无法恢复话题。") { app in
+                let core = try app.requireNode().core
+                let thread = try await core.thread(threadID)
+                try await core.archiveThread(threadID, archived: false)
+                app.model.pendingSelection = .thread(contactID: thread.contactID, threadID: threadID)
+            }
+        }
         actions.markRead = { [weak self] contactID in
             guard let self else { return }
             model.unreadReplies.subtract(model.outgoing.filter { $0.contactID == contactID }.map(\.id))
@@ -535,7 +618,14 @@ extension AppController {
         }
         actions.revokeGrant = { [weak self] id in
             self?.perform("无法撤销授权。") { app in
-                _ = try await app.requireNode().core.revokeGrant(id)
+                let node = try app.requireNode()
+                let revokedIDs = try await node.core.revokeGrant(id)
+                await node.cancelAutoReplies(for: revokedIDs)
+            }
+        }
+        actions.cancelOutgoing = { [weak self] id in
+            self?.perform("无法取消提问。") { app in
+                _ = try await app.requireNode().cancelOutgoing(id)
             }
         }
         actions.askInThread = { [weak self] id, threadID, project, question in
@@ -644,6 +734,25 @@ extension AppController {
                 try await app.requireNode().rejectFriend(id)
             }
         }
+        actions.deleteFriend = { [weak self] id in
+            self?.perform("无法删除好友。") { app in
+                try await app.requireNode().deleteFriend(id)
+                let ids = app.model.outgoing.filter { $0.contactID == id }.map(\.id)
+                app.model.unreadReplies.subtract(ids)
+            }
+        }
+        actions.blockFriend = { [weak self] id in
+            self?.perform("无法屏蔽好友。") { app in
+                try await app.requireNode().blockFriend(id)
+                let ids = app.model.outgoing.filter { $0.contactID == id }.map(\.id)
+                app.model.unreadReplies.subtract(ids)
+            }
+        }
+        actions.unblockFriend = { [weak self] id in
+            self?.perform("无法解除屏蔽。") { app in
+                try await app.requireNode().unblockFriend(id)
+            }
+        }
         actions.setContactAlias = { [weak self] contactID, alias in
             self?.perform("无法保存好友备注。") { app in
                 _ = try await app.requireNode().core.setContactAlias(contactID, alias: alias)
@@ -667,6 +776,30 @@ extension AppController {
         actions.addProject = { [weak self] in
             self?.perform("无法添加项目。") { app in try await app.addProject() }
         }
+        actions.updateProject = { [weak self] project in
+            self?.perform("无法保存共享目录。") { app in
+                let core = try app.requireNode().core
+                var clean = project
+                clean.name = project.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                clean.description = project.description.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.name.isEmpty, !clean.path.isEmpty else {
+                    throw AppError.projectNotFound
+                }
+                do {
+                    try await core.upsertProject(clean)
+                } catch {
+                    if String(describing: error).contains("UNIQUE") {
+                        throw AppError.duplicateProjectName
+                    }
+                    throw error
+                }
+            }
+        }
+        actions.deleteProject = { [weak self] id in
+            self?.perform("无法移除共享目录。") { app in
+                try await app.requireNode().core.deleteProject(id)
+            }
+        }
         actions.setProjectExposed = { [weak self] id, exposed in
             self?.perform("无法更新项目共享状态。") { app in
                 let core = try app.requireNode().core
@@ -675,6 +808,11 @@ extension AppController {
                 }
                 project.exposed = exposed
                 try await core.upsertProject(project)
+            }
+        }
+        actions.saveNetworkSettings = { [weak self] settings in
+            self?.perform("无法保存网络设置。") { app in
+                try await app.applyNetworkSettings(settings)
             }
         }
         actions.setServiceRunning = { [weak self] running in self?.setServiceRunning(running) }
@@ -780,6 +918,56 @@ extension AppController {
         }
         if enabled && login.status == .requiresApproval {
             throw AppError.loginNeedsApproval
+        }
+    }
+
+    private func applyNetworkSettings(_ raw: NetworkSettings) async throws {
+        guard (1...65535).contains(raw.peerPort) else {
+            throw AppError.invalidNetworkSettings("端口必须在 1 到 65535 之间。")
+        }
+        let cleanedRanges = raw.extraAllowedRanges
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if let bad = cleanedRanges.first(where: { !LAN.isValidCIDR($0) }) {
+            throw AppError.invalidNetworkSettings("允许网段格式无效：\(bad)")
+        }
+        let cleanHost = raw.advertisedHost?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedHost = (cleanHost?.isEmpty == false) ? cleanHost : nil
+        if let normalizedHost {
+            let invalid = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "/:?"))
+            if normalizedHost.rangeOfCharacter(from: invalid) != nil {
+                throw AppError.invalidNetworkSettings("对外地址只需填写主机名或 IP。")
+            }
+        }
+        let cleanName = raw.nodeName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedName = (cleanName?.isEmpty == false) ? cleanName : nil
+
+        let normalized = NetworkSettings(
+            nodeName: normalizedName,
+            peerPort: raw.peerPort,
+            extraAllowedRanges: cleanedRanges,
+            advertisedHost: normalizedHost
+        )
+
+        if launchOptions == nil {
+            launchOptions = try Self.parseLaunchOptions(Array(CommandLine.arguments.dropFirst()))
+        }
+        guard var options = launchOptions else { throw AppError.invalidArguments }
+        options.nameOverride = nil
+        options.portOverride = nil
+        options.hostOverride = nil
+        options.allowedOverrides = nil
+        launchOptions = options
+
+        saveNetworkSettings(normalized, for: options.dataDir)
+        model.networkSettings = normalized
+        model.myName = normalizedName ?? Self.defaultSystemName
+
+        let wasRunning = if let node { await node.isRunning } else { false }
+        await node?.stop()
+        node = nil
+        if wasRunning {
+            try await startNode()
         }
     }
 

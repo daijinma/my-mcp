@@ -1,7 +1,14 @@
 # MyMCP (Collab Inbox) — Design
 
-Version: 1.4.0 · Date: 2026-12-09 · Status: Draft
+Version: 1.5.0 · Date: 2026-12-10 · Status: Draft
 Product name: **MyMCP** (`MyMCP.app`). Former working name 协作信箱 / `CollabInbox`.
+
+## 0d. Revision 1.5
+
+- **Friend & project lifecycle.** Added `deleteContact` / `blockContact` / `unblockContact` in `Core` + `NodeHost` (invalidating tokens, revoking grants, cancelling active subprocesses, and cleaning FK-linked history), full SHA-256 fingerprint inspection in friend info & Settings, and project edit/delete (`name`, `description`, `excludes`, `path`) in GUI.
+- **Conversation lifecycle & process cleanup.** Added GUI unarchive for archived threads (`threads(includeArchived: true)`), outgoing question cancel button in chat cards, and automatic subprocess termination on grant revocation, peer cancel, and `NodeHost.stop()`.
+- **MCP & CLI alignment.** Made `project` optional in MCP `ask` and `collab ask <contact> "<question>"`; server-side `/outgoing?contact=` now matches alias, original name, or ID; added `include_archived` on `list_threads` / `/threads`; expanded `MCPInstaller` to cover OpenCode (`~/.config/opencode/opencode.json`), Cursor (`~/.cursor/mcp.json`), and Claude multi-account variants (`~/.claude<N>/.claude.json`).
+- **Networking & VPN.** Added Tailscale/CGNAT (`100.64.0.0/10`) to `LAN.defaults`, plus GUI settings (and `--host`/`--allow` flags) for node name, peer port, advertised host, and extra allowed CIDRs.
 
 ## 0c. Revision 1.4
 

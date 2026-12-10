@@ -18,7 +18,7 @@ public struct MainWindowView: View {
     }
 
     public var body: some View {
-        let snapshotHeight: CGFloat = selection == .settings ? 760 : 580
+        let snapshotHeight: CGFloat = selection == .settings ? 1040 : 580
 
         HStack(spacing: 0) {
             WorkspaceSidebar(model: model, selection: $selection)
@@ -50,7 +50,7 @@ public struct MainWindowView: View {
         }
         .onChange(of: model.pendingSelection) { _, _ in consumePendingSelection() }
         .onChange(of: model.activeContacts.map(\.id)) { _, _ in ensureSelection() }
-        .onChange(of: model.threads.map(\.id)) { _, _ in ensureSelection() }
+        .onChange(of: model.threads.filter { $0.status == .active }.map(\.id)) { _, _ in ensureSelection() }
     }
 
     @ViewBuilder
@@ -137,10 +137,14 @@ private struct WorkspaceSidebar: View {
     @State private var linkInput = ""
     @State private var copiedLink = false
     @State private var collapsedFriends: Set<String> = []
+    @State private var showArchivedThreads = false
     @State private var renamingThreadID: String?
     @State private var renameDraft = ""
     @State private var aliasingContact: Contact?
     @State private var aliasDraft = ""
+    @State private var infoContact: Contact?
+    @State private var confirmingBlockContact: Contact?
+    @State private var confirmingDeleteContact: Contact?
 
     private var effectivePermission: PermissionMode {
         if model.replyDefaults.permission == .allowToday, !model.replyDefaults.allowsAutoProcess() {
@@ -314,6 +318,13 @@ private struct WorkspaceSidebar: View {
                         Button("接受") { model.actions.acceptFriend(contact.id) }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                        Spacer(minLength: 0)
+                        if !isSnapshotRender {
+                            Button("屏蔽") { confirmingBlockContact = contact }
+                                .buttonStyle(.plain)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .padding(8)
@@ -358,6 +369,11 @@ private struct WorkspaceSidebar: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                 }
+
+                if !model.archivedThreads.isEmpty {
+                    archivedSection
+                        .padding(.top, 4)
+                }
             }
         }
         .sheet(isPresented: Binding(
@@ -387,6 +403,101 @@ private struct WorkspaceSidebar: View {
                 aliasingContact = nil
             } onCancel: {
                 aliasingContact = nil
+            }
+        }
+        .sheet(item: $infoContact) { contact in
+            ContactInfoSheet(
+                contact: contact,
+                onBlock: {
+                    infoContact = nil
+                    confirmingBlockContact = contact
+                },
+                onDelete: {
+                    infoContact = nil
+                    confirmingDeleteContact = contact
+                },
+                onClose: { infoContact = nil }
+            )
+        }
+        .alert(
+            "屏蔽好友？",
+            isPresented: Binding(
+                get: { confirmingBlockContact != nil },
+                set: { if !$0 { confirmingBlockContact = nil } }
+            ),
+            presenting: confirmingBlockContact
+        ) { contact in
+            Button("取消", role: .cancel) { confirmingBlockContact = nil }
+            Button("屏蔽", role: .destructive) {
+                model.actions.blockFriend(contact.id)
+                confirmingBlockContact = nil
+            }
+        } message: { contact in
+            Text("屏蔽「\(contact.displayName)」后将吊销双方授权并拒绝该设备今后的连接与提问；可在「设置与 MCP」中随时解除屏蔽。")
+        }
+        .alert(
+            "删除好友？",
+            isPresented: Binding(
+                get: { confirmingDeleteContact != nil },
+                set: { if !$0 { confirmingDeleteContact = nil } }
+            ),
+            presenting: confirmingDeleteContact
+        ) { contact in
+            Button("取消", role: .cancel) { confirmingDeleteContact = nil }
+            Button("删除", role: .destructive) {
+                model.actions.deleteFriend(contact.id)
+                confirmingDeleteContact = nil
+            }
+        } message: { contact in
+            Text("将移除「\(contact.displayName)」以及本地保存的所有与 TA 相关的历史对话、话题和授权。")
+        }
+    }
+
+    private var archivedSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    showArchivedThreads.toggle()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: showArchivedThreads ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text("已归档话题 (\(model.archivedThreads.count))")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showArchivedThreads {
+                ForEach(model.archivedThreads) { thread in
+                    HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(model.threadTitle(thread))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Text("\(model.contactName(thread.contactID)) · \(UIFormat.relativeAgo(from: thread.updatedAt))")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Button("恢复") {
+                            model.actions.unarchiveThread(thread.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                }
             }
         }
     }
@@ -472,6 +583,9 @@ private struct WorkspaceSidebar: View {
                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
             )
             .contextMenu {
+                Button("查看好友信息…") {
+                    infoContact = contact
+                }
                 Button("设置备注…") {
                     aliasDraft = contact.alias ?? ""
                     aliasingContact = contact
@@ -486,6 +600,13 @@ private struct WorkspaceSidebar: View {
                     collapsedFriends.remove(contact.id)
                     let newID = model.actions.createThread(contact.id, "", "")
                     selection = .thread(contactID: contact.id, threadID: newID)
+                }
+                Divider()
+                Button("屏蔽好友…") {
+                    confirmingBlockContact = contact
+                }
+                Button("删除好友…", role: .destructive) {
+                    confirmingDeleteContact = contact
                 }
             }
 
@@ -691,6 +812,9 @@ private struct FriendConversationPane: View {
     @State private var renameText = ""
     @State private var showAliasSheet = false
     @State private var aliasText = ""
+    @State private var showContactInfo = false
+    @State private var showBlockConfirm = false
+    @State private var showDeleteConfirm = false
 
     private var contact: Contact? {
         model.contacts.first { $0.id == contactID }
@@ -829,6 +953,38 @@ private struct FriendConversationPane: View {
                 }
             }
         }
+        .sheet(isPresented: $showContactInfo) {
+            if let contact {
+                ContactInfoSheet(
+                    contact: contact,
+                    onBlock: {
+                        showContactInfo = false
+                        showBlockConfirm = true
+                    },
+                    onDelete: {
+                        showContactInfo = false
+                        showDeleteConfirm = true
+                    },
+                    onClose: { showContactInfo = false }
+                )
+            }
+        }
+        .alert("屏蔽好友？", isPresented: $showBlockConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("屏蔽", role: .destructive) {
+                model.actions.blockFriend(contactID)
+            }
+        } message: {
+            Text("屏蔽「\(contact?.displayName ?? model.contactName(contactID))」后将吊销双方授权并拒绝该设备今后的连接与提问；可在「设置与 MCP」中随时解除屏蔽。")
+        }
+        .alert("删除好友？", isPresented: $showDeleteConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                model.actions.deleteFriend(contactID)
+            }
+        } message: {
+            Text("将移除「\(contact?.displayName ?? model.contactName(contactID))」以及本地保存的所有与 TA 相关的历史对话、话题和授权。")
+        }
     }
 
     private func commitRename() {
@@ -892,6 +1048,16 @@ private struct FriendConversationPane: View {
                         }
                         .buttonStyle(.plain)
                         .help("点击设置好友备注（原名：\(contact.name)）")
+
+                        Button {
+                            showContactInfo = true
+                        } label: {
+                            Image(systemName: "info.circle")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("查看好友指纹、地址与管理操作")
                     }
 
                     if let thread {
@@ -1175,6 +1341,103 @@ private struct ContactAliasSheet: View {
     }
 }
 
+private struct ContactInfoSheet: View {
+    let contact: Contact
+    let onBlock: () -> Void
+    let onDelete: () -> Void
+    let onClose: () -> Void
+
+    @State private var copiedFP = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(contact.displayName)
+                        .font(.headline)
+                    if contact.alias != nil && contact.displayName != contact.name {
+                        Text("原名：\(contact.name)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                HStack(spacing: 5) {
+                    OnlineDot(online: UIFormat.isOnline(contact.lastSeenAt), size: 7)
+                    Text(UIFormat.onlineLabel(contact.lastSeenAt))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("最近地址")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Text(contact.address.isEmpty ? "未知" : contact.address)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("TLS 证书指纹 (SHA-256)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(copiedFP ? "已复制" : "复制指纹") {
+                            Pasteboard.copy(contact.nodeID)
+                            copiedFP = true
+                            Task {
+                                try? await Task.sleep(for: .seconds(2))
+                                copiedFP = false
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    Text(contact.nodeID)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                }
+
+                if !contact.directory.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("对方共享项目 (\(contact.directory.count))")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Text(contact.directory.map(\.name).joined(separator: "、"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Button("屏蔽好友", action: onBlock)
+                    .buttonStyle(.bordered)
+                Button("删除好友", role: .destructive, action: onDelete)
+                    .buttonStyle(.bordered)
+                Spacer()
+                Button("关闭", action: onClose)
+                    .buttonStyle(.borderedProminent)
+            }
+            .controlSize(.small)
+        }
+        .padding(18)
+        .frame(width: 400)
+    }
+}
+
 // MARK: - Workspace Outgoing Card (My Question + Received Reply + Copy to AI)
 
 private struct WorkspaceOutgoingCard: View {
@@ -1186,6 +1449,15 @@ private struct WorkspaceOutgoingCard: View {
     @State private var copied = false
 
     private var reply: Reply? { model.replies[request.id] }
+
+    private var waitingStatusText: String {
+        switch request.status {
+        case .queued: "对方离线，排队重试中…"
+        case .processing: "对方 AI 正在回答…"
+        case .held: "对方正在安全复核回复…"
+        default: "等待对方批准…"
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1267,11 +1539,17 @@ private struct WorkspaceOutgoingCard: View {
                     }
                 }
             } else if !request.status.isTerminal {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     SmallProgressIndicator(size: .mini)
-                    Text(request.status == .processing ? "对方 AI 正在回答…" : "等待对方批准…")
+                    Text(waitingStatusText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("取消") {
+                        model.actions.cancelOutgoing(request.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
                 }
             }
         }
@@ -1763,6 +2041,20 @@ private struct WorkspaceSettingsPane: View {
     @Environment(\.isSnapshotRender) private var isSnapshotRender
     @Bindable var model: InboxModel
     @State private var copiedPrompt = false
+    @State private var copiedFingerprint = false
+    @State private var nodeNameDraft: String
+    @State private var peerPortDraft: String
+    @State private var advertisedHostDraft: String
+    @State private var extraRangesDraft: String
+    @State private var networkValidationError: String?
+
+    init(model: InboxModel) {
+        self.model = model
+        _nodeNameDraft = State(initialValue: model.networkSettings.nodeName ?? "")
+        _peerPortDraft = State(initialValue: String(model.networkSettings.peerPort))
+        _advertisedHostDraft = State(initialValue: model.networkSettings.advertisedHost ?? "")
+        _extraRangesDraft = State(initialValue: model.networkSettings.extraAllowedRanges.joined(separator: ", "))
+    }
 
     private var defaults: ReplyDefaults { model.replyDefaults }
 
@@ -1804,6 +2096,13 @@ private struct WorkspaceSettingsPane: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onChange(of: model.networkSettings) { _, updated in
+            nodeNameDraft = updated.nodeName ?? ""
+            peerPortDraft = String(updated.peerPort)
+            advertisedHostDraft = updated.advertisedHost ?? ""
+            extraRangesDraft = updated.extraAllowedRanges.joined(separator: ", ")
+            networkValidationError = nil
+        }
     }
 
     private var settingsContent: some View {
@@ -1811,9 +2110,29 @@ private struct WorkspaceSettingsPane: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("设置与 MCP")
                     .font(.title3.weight(.semibold))
-                Text("配置收到好友消息时的默认行为，以及本机 AI 客户端的 MCP 接入。")
+                Text("配置收到好友消息时的默认行为、本机身份与网络以及 MCP 接入。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            if let error = model.lastError, !error.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Spacer()
+                    Button { model.lastError = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(10)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
 
             // Section 1: MCP Integration
@@ -1822,7 +2141,15 @@ private struct WorkspaceSettingsPane: View {
             // Section 2: Default Reply Behavior
             defaultsCard
 
-            // Section 3: General
+            // Section 3: Identity & Network
+            networkCard
+
+            // Section 4: Blocked Contacts (only when non-empty)
+            if !model.blockedContacts.isEmpty {
+                blockedContactsCard
+            }
+
+            // Section 5: General
             generalCard
         }
         .padding(20)
@@ -1861,7 +2188,7 @@ private struct WorkspaceSettingsPane: View {
                 }
             }
 
-            Text("接入后，你的 Claude Code / Codex / Antigravity / Gemini 可直接调用 ask 提问，或用 list_outgoing 读取同事刚发来的回复继续工作。")
+            Text("接入后，你的 Claude Code（含多账号）/ Codex / Antigravity / Gemini / OpenCode / Cursor 可直接调用 ask 提问或读取同事回复。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2073,6 +2400,230 @@ private struct WorkspaceSettingsPane: View {
         }
     }
 
+    private var networkDirty: Bool {
+        let trimmedName = nodeNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedName = (model.networkSettings.nodeName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHost = advertisedHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedHost = (model.networkSettings.advertisedHost ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedRanges = parseRangeTokens(extraRangesDraft)
+        return trimmedName != savedName
+            || peerPortDraft.trimmingCharacters(in: .whitespacesAndNewlines) != String(model.networkSettings.peerPort)
+            || trimmedHost != savedHost
+            || parsedRanges != model.networkSettings.extraAllowedRanges
+    }
+
+    private var networkCard: some View {
+        CardBox {
+            HStack {
+                Label("本机身份与网络", systemImage: "network")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                if !model.fingerprint.isEmpty {
+                    Button(copiedFingerprint ? "已复制指纹" : "复制完整指纹") {
+                        Pasteboard.copy(model.fingerprint)
+                        copiedFingerprint = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(2))
+                            copiedFingerprint = false
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 12) {
+                Text("监听地址")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 82, alignment: .leading)
+                Text(model.address.isEmpty ? "服务未运行" : model.address)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(model.address.isEmpty ? .tertiary : .primary)
+                    .textSelection(.enabled)
+                Spacer()
+            }
+
+            HStack(spacing: 12) {
+                Text("证书指纹")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 82, alignment: .leading)
+                Text(model.fingerprint.isEmpty ? "尚未生成" : UIFormat.shortFingerprint(model.fingerprint))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+
+            Divider()
+
+            HStack(spacing: 12) {
+                Text("本机名称")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 82, alignment: .leading)
+                if isSnapshotRender {
+                    Text(nodeNameDraft.isEmpty ? (model.myName.isEmpty ? "系统默认" : model.myName) : nodeNameDraft)
+                        .font(.caption)
+                } else {
+                    TextField(model.myName.isEmpty ? "默认使用系统用户名" : model.myName, text: $nodeNameDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 12) {
+                Text("监听端口")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 82, alignment: .leading)
+                if isSnapshotRender {
+                    Text(peerPortDraft)
+                        .font(.caption.monospaced())
+                } else {
+                    TextField("7443", text: $peerPortDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .frame(width: 96)
+                }
+                Text("默认 7443")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Spacer()
+            }
+
+            HStack(spacing: 12) {
+                Text("对外地址")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 82, alignment: .leading)
+                if isSnapshotRender {
+                    Text(advertisedHostDraft.isEmpty ? "自动检测局域网 IP" : advertisedHostDraft)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    TextField("留空自动检测（VPN 时可填如 100.x.y.z）", text: $advertisedHostDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 12) {
+                    Text("额外允许网段")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 82, alignment: .leading)
+                    if isSnapshotRender {
+                        Text(extraRangesDraft.isEmpty ? "无额外网段" : extraRangesDraft)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        TextField("可选 CIDR，逗号分隔，如 198.51.100.0/24", text: $extraRangesDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                    }
+                }
+                Text("默认已允许局域网 (RFC 1918) 与 Tailscale (100.64.0.0/10)。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.leading, 94)
+            }
+
+            if let networkValidationError {
+                Text(networkValidationError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            if !isSnapshotRender && networkDirty {
+                HStack {
+                    Spacer()
+                    Button("保存并重启服务", action: saveNetwork)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private var blockedContactsCard: some View {
+        CardBox {
+            Label("已屏蔽好友 (\(model.blockedContacts.count))", systemImage: "hand.raised")
+                .font(.callout.weight(.semibold))
+            VStack(spacing: 0) {
+                ForEach(Array(model.blockedContacts.enumerated()), id: \.element.id) { index, contact in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(contact.name)
+                                .font(.callout.weight(.medium))
+                            Text(UIFormat.shortFingerprint(contact.nodeID))
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                        }
+                        Spacer()
+                        Button("解除屏蔽") {
+                            model.actions.unblockFriend(contact.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 6)
+                    if index < model.blockedContacts.count - 1 {
+                        Divider()
+                    }
+                }
+            }
+        }
+    }
+
+    private func parseRangeTokens(_ raw: String) -> [String] {
+        raw.split { $0 == "," || $0.isNewline || $0.isWhitespace }
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private func isValidCIDR(_ cidr: String) -> Bool {
+        let parts = cidr.split(separator: "/", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count) else { return false }
+        let octets = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4, octets.allSatisfy({ UInt8($0) != nil }) else { return false }
+        if parts.count == 2 {
+            guard let bits = Int(parts[1]), (0...32).contains(bits) else { return false }
+        }
+        return true
+    }
+
+    private func saveNetwork() {
+        let portStr = peerPortDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let port = Int(portStr), (1...65535).contains(port) else {
+            networkValidationError = "端口必须是 1 到 65535 之间的整数。"
+            return
+        }
+        let hostTrimmed = advertisedHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !hostTrimmed.isEmpty {
+            let invalidChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "/:?"))
+            if hostTrimmed.rangeOfCharacter(from: invalidChars) != nil {
+                networkValidationError = "对外地址只需填写主机名或 IP，不要带协议或端口。"
+                return
+            }
+        }
+        let ranges = parseRangeTokens(extraRangesDraft)
+        if let bad = ranges.first(where: { !isValidCIDR($0) }) {
+            networkValidationError = "网段格式无效：\(bad)（示例：100.64.0.0/10 或 192.168.1.0/24）"
+            return
+        }
+        networkValidationError = nil
+        let nameTrimmed = nodeNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let settings = NetworkSettings(
+            nodeName: nameTrimmed.isEmpty ? nil : nameTrimmed,
+            peerPort: port,
+            extraAllowedRanges: ranges,
+            advertisedHost: hostTrimmed.isEmpty ? nil : hostTrimmed
+        )
+        model.actions.saveNetworkSettings(settings)
+    }
+
     private var generalCard: some View {
         CardBox {
             HStack(spacing: 8) {
@@ -2178,6 +2729,8 @@ private struct WorkspaceSettingsPane: View {
 private struct WorkspaceProjectsPane: View {
     @Environment(\.isSnapshotRender) private var isSnapshotRender
     @Bindable var model: InboxModel
+    @State private var editingProject: Project?
+    @State private var confirmingDeleteProject: Project?
 
     var body: some View {
         Group {
@@ -2188,6 +2741,33 @@ private struct WorkspaceProjectsPane: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .sheet(item: $editingProject) { project in
+            ProjectEditorSheet(
+                project: project,
+                onPickFolder: { onPicked in model.actions.pickFolder(onPicked) },
+                onSave: { updated in
+                    model.actions.updateProject(updated)
+                    editingProject = nil
+                },
+                onCancel: { editingProject = nil }
+            )
+        }
+        .alert(
+            "移除共享目录？",
+            isPresented: Binding(
+                get: { confirmingDeleteProject != nil },
+                set: { if !$0 { confirmingDeleteProject = nil } }
+            ),
+            presenting: confirmingDeleteProject
+        ) { project in
+            Button("取消", role: .cancel) { confirmingDeleteProject = nil }
+            Button("移除", role: .destructive) {
+                model.actions.deleteProject(project.id)
+                confirmingDeleteProject = nil
+            }
+        } message: { project in
+            Text("将从共享目录列表中移除「\(project.name)」，不会删除磁盘上的本地文件。")
+        }
     }
 
     private var projectsContent: some View {
@@ -2210,6 +2790,26 @@ private struct WorkspaceProjectsPane: View {
                 .controlSize(.small)
             }
 
+            if let error = model.lastError, !error.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Spacer()
+                    Button { model.lastError = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(10)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             if model.projects.isEmpty {
                 CardBox {
                     Text("尚未添加目录，点击右上角「添加目录」选择本地项目文件夹。")
@@ -2222,23 +2822,57 @@ private struct WorkspaceProjectsPane: View {
                 CardBox {
                     VStack(spacing: 0) {
                         ForEach(Array(model.projects.enumerated()), id: \.element.id) { index, project in
-                            HStack(spacing: 12) {
+                            HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(project.name)
-                                        .font(.callout.weight(.medium))
+                                    HStack(spacing: 6) {
+                                        Text(project.name)
+                                            .font(.callout.weight(.medium))
+                                        if !project.excludes.isEmpty {
+                                            Text("已排除 \(project.excludes.count) 项")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Color.primary.opacity(0.06), in: Capsule())
+                                        }
+                                    }
+                                    if !project.description.isEmpty {
+                                        Text(project.description)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
                                     Text(project.path)
                                         .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(.tertiary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
                                 }
-                                Spacer()
+                                Spacer(minLength: 6)
+                                if !isSnapshotRender {
+                                    Button("编辑") {
+                                        editingProject = project
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
                                 NativeSwitchToggle(
                                     isOn: Binding(
                                         get: { project.exposed },
                                         set: { model.actions.setProjectExposed(project.id, $0) }
                                     )
                                 )
+                                if !isSnapshotRender {
+                                    Button {
+                                        confirmingDeleteProject = project
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("移除共享目录")
+                                }
                             }
                             .padding(.vertical, 8)
                             if index < model.projects.count - 1 {
@@ -2251,6 +2885,128 @@ private struct WorkspaceProjectsPane: View {
         }
         .padding(20)
         .frame(maxWidth: 560, alignment: .leading)
+    }
+}
+
+private struct ProjectEditorSheet: View {
+    @State private var name: String
+    @State private var description: String
+    @State private var path: String
+    @State private var excludesText: String
+    @State private var exposed: Bool
+
+    private let projectID: String
+    private let onPickFolder: (@escaping @MainActor (String) -> Void) -> Void
+    private let onSave: (Project) -> Void
+    private let onCancel: () -> Void
+
+    init(
+        project: Project,
+        onPickFolder: @escaping (@escaping @MainActor (String) -> Void) -> Void,
+        onSave: @escaping (Project) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.projectID = project.id
+        _name = State(initialValue: project.name)
+        _description = State(initialValue: project.description)
+        _path = State(initialValue: project.path)
+        _excludesText = State(initialValue: project.excludes.joined(separator: "\n"))
+        _exposed = State(initialValue: project.exposed)
+        self.onPickFolder = onPickFolder
+        self.onSave = onSave
+        self.onCancel = onCancel
+    }
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("编辑共享目录")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("项目名称（对方可见）")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                TextField("例如 billing-service", text: $name)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("项目说明（帮助对方 AI 判断是否提问该项目）")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                TextField("可选：简述模块职责或技术栈", text: $description)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("本地目录路径")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text(path)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("更改…") {
+                        onPickFolder { picked in
+                            path = picked
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("额外排除路径规则（每行一个 glob）")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $excludesText)
+                    .font(.caption.monospaced())
+                    .frame(height: 72)
+                    .padding(4)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                    )
+                Text("默认已排除：\(Policy.defaultExcludes.joined(separator: "  "))")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
+            Toggle("对好友公开共享该项目", isOn: $exposed)
+                .font(.callout)
+
+            HStack {
+                Spacer()
+                Button("取消", action: onCancel)
+                Button("保存") {
+                    let excludes = excludesText
+                        .components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    onSave(Project(
+                        id: projectID,
+                        name: trimmedName,
+                        description: description.trimmingCharacters(in: .whitespacesAndNewlines),
+                        path: path,
+                        excludes: excludes,
+                        exposed: exposed
+                    ))
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(trimmedName.isEmpty || path.isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 430)
     }
 }
 

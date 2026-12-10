@@ -418,6 +418,41 @@ private final class ChangeFlag: @unchecked Sendable {
     // Symlink creation works safely.
     let link = MCPInstaller.ensureCLISymlink(targetBinary: fakeBin.path, home: home)
     #expect(link == home.appendingPathComponent(".local/bin/collab").path)
+
+    // OpenCode, Cursor, and Claude multi-account variant (.claude2) support.
+    try FileManager.default.createDirectory(at: home.appendingPathComponent(".config/opencode"), withIntermediateDirectories: true)
+    try Data(#"{"model":"anthropic/claude","mcp":{"memory":{"type":"local","command":["mem"],"enabled":true}}}"#.utf8)
+        .write(to: home.appendingPathComponent(".config/opencode/opencode.json"))
+    try FileManager.default.createDirectory(at: home.appendingPathComponent(".cursor"), withIntermediateDirectories: true)
+    try Data(#"{"mcpServers":{"existing":{"command":"foo"}}}"#.utf8)
+        .write(to: home.appendingPathComponent(".cursor/mcp.json"))
+    try FileManager.default.createDirectory(at: home.appendingPathComponent(".claude2"), withIntermediateDirectories: true)
+    try Data(#"{"mcpServers":{}}"#.utf8)
+        .write(to: home.appendingPathComponent(".claude2/.claude.json"))
+
+    let extraStatus = MCPInstaller.installAllDetected(binaryPath: fakeBin.path, home: home)
+    #expect(extraStatus.first(where: { $0.id == "opencode" })?.installed == true)
+    #expect(extraStatus.first(where: { $0.id == "cursor" })?.installed == true)
+    #expect(extraStatus.first(where: { $0.id == "claude2" })?.installed == true)
+
+    let ocJSON = try JSONSerialization.jsonObject(
+        with: Data(contentsOf: home.appendingPathComponent(".config/opencode/opencode.json"))
+    ) as! [String: Any]
+    #expect(ocJSON["model"] as? String == "anthropic/claude")
+    let ocMCP = ocJSON["mcp"] as! [String: Any]
+    #expect(ocMCP["memory"] != nil)
+    let ocCollab = ocMCP["collab"] as! [String: Any]
+    #expect(ocCollab["type"] as? String == "local")
+    #expect(ocCollab["command"] as? [String] == [fakeBin.path, "mcp"])
+    #expect(ocCollab["enabled"] as? Bool == true)
+
+    let removedOC = try MCPInstaller.uninstall(clientID: "opencode", home: home)
+    #expect(removedOC.first(where: { $0.id == "opencode" })?.installed == false)
+    let ocAfter = try JSONSerialization.jsonObject(
+        with: Data(contentsOf: home.appendingPathComponent(".config/opencode/opencode.json"))
+    ) as! [String: Any]
+    #expect((ocAfter["mcp"] as? [String: Any])?["memory"] != nil)
+    #expect((ocAfter["mcp"] as? [String: Any])?["collab"] == nil)
 }
 
 @Test func reassignAndRetryRecoverFailedProcessingRequest() async throws {
@@ -663,5 +698,78 @@ private final class ChangeFlag: @unchecked Sendable {
         let detail = try LocalAPI.decoder.decode(LocalAPI.ThreadDetail.self, from: detailData)
         #expect(detail.thread.id == sharedThread.id)
         #expect(detail.messages.count == 4)
+
+        // Verify `/outgoing?contact=` matches both friend alias AND original name, and `/threads?include_archived=1`.
+        _ = try await pair.b.core.setContactAlias(alice, alias: "阿里斯")
+        let filteredByAlias = try await local(pair.b, "/outgoing?contact=%E9%98%BF%E9%87%8C%E6%96%AF", [LocalAPI.RequestInfo].self)
+        #expect(filteredByAlias.count == 4)
+        let filteredByOriginal = try await local(pair.b, "/outgoing?contact=Alice", [LocalAPI.RequestInfo].self)
+        #expect(filteredByOriginal.count == 4)
+
+        try await pair.b.core.archiveThread(sharedThread.id, archived: true)
+        #expect(try await local(pair.b, "/threads", [LocalAPI.ThreadInfo].self).isEmpty)
+        let withArchived = try await local(pair.b, "/threads?include_archived=1", [LocalAPI.ThreadInfo].self)
+        #expect(withArchived.first?.id == sharedThread.id)
+    }
+}
+
+@Test func tailscaleLANDefaultsAndCIDRValidation() {
+    #expect(LAN.allows("100.64.1.25", ranges: []))
+    #expect(LAN.allows("100.127.255.254", ranges: []))
+    #expect(!LAN.allows("8.8.8.8", ranges: []))
+    #expect(LAN.isValidCIDR("198.51.100.0/24"))
+    #expect(LAN.isValidCIDR("100.64.0.0/10"))
+    #expect(!LAN.isValidCIDR("198.51.100.0/33"))
+    #expect(!LAN.isValidCIDR("not-an-ip/24"))
+}
+
+@Test func blockAndDeleteFriendInvalidateTokenAndCancelRunningSubprocess() async throws {
+    let pair = try Pair()
+    try await pair.run { alice, bob in
+        // Launch a slow auto-reply subprocess, then revoke its grant and confirm it cancels cleanly with no error.
+        let slowTool = LocalAITool(
+            id: "slow-cli", title: "Slow CLI", binaryPath: "/bin/sh",
+            command: "cat >/dev/null; sleep 30"
+        )
+        await pair.a.setDetectedTools([slowTool])
+        let out = try await pair.b.ask(contactID: alice, sessionID: "s-slow", project: "main", question: "Slow?")
+        try await until { try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).count == 1 }
+        let req = try #require(try await pair.a.core.requests(direction: .incoming, status: .awaitingApproval).first)
+        let decided = try await pair.a.core.decide(requestID: req.id, .allowAlways, channel: .gui,
+                                                 folderPath: pair.dir.path, aiTool: "slow-cli")
+        await pair.a.scheduleAutoReplies()
+        try await until { await pair.a.autoReply.running.contains(req.id) }
+
+        let revokedIDs = try await pair.a.core.revokeGrant(try #require(decided.grantID))
+        await pair.a.cancelAutoReplies(for: revokedIDs)
+        try await until { await !pair.a.autoReply.running.contains(req.id) }
+        #expect(await pair.a.autoReply.errors[req.id] == nil)
+        #expect(try await pair.a.core.request(req.id).status == .revoked)
+        _ = out
+
+        // Block Bob on Alice -> Bob's token gets 401 immediately & Alice rejects re-add.
+        let aAddr = await pair.a.address
+        let bobToken = try #require(try await pair.b.secrets.string("peer-token." + alice))
+        #expect(try await PeerClient.exchange(address: aAddr, fingerprint: pair.a.fingerprint,
+                                              path: "/v1/directory", token: bobToken).1 == 200)
+        try await pair.a.blockFriend(bob)
+        #expect(try await PeerClient.exchange(address: aAddr, fingerprint: pair.a.fingerprint,
+                                              path: "/v1/directory", token: bobToken).1 == 401)
+        let blockedOut = try await pair.b.ask(contactID: alice, sessionID: "s2", project: "main", question: "Blocked?")
+        #expect(blockedOut.status == .queued)
+        // Unblock Bob -> contact removed so Bob can be deleted/re-added cleanly.
+        try await pair.a.unblockFriend(bob)
+        #expect(try await pair.a.core.contacts().isEmpty)
+    }
+
+    // Delete friend end-to-end
+    let pair2 = try Pair()
+    try await pair2.run { alice, bob in
+        let aAddr = await pair2.a.address
+        let bobToken = try #require(try await pair2.b.secrets.string("peer-token." + alice))
+        try await pair2.a.deleteFriend(bob)
+        #expect(try await pair2.a.core.contacts().isEmpty)
+        #expect(try await PeerClient.exchange(address: aAddr, fingerprint: pair2.a.fingerprint,
+                                              path: "/v1/directory", token: bobToken).1 == 401)
     }
 }

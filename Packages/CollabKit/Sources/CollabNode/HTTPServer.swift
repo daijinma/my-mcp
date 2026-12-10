@@ -173,6 +173,7 @@ extension NodeHost {
                 let (q, reply) = try await core.fetch(requestID: id, by: peer.id)
                 if q.status.isTerminal { return try json(PeerStatus(q, reply)) }
                 let cancelled = try await core.cancel(requestID: id, by: peer.id)
+                cancelAutoReplies(for: [id])
                 return try json(PeerStatus(cancelled))
             case (.delete, "sessions"):
                 try await core.endSession(contactID: peer.id, sessionID: id)
@@ -199,9 +200,11 @@ extension NodeHost {
             })
         case (.get, "threads") where path.count == 1:
             let contactFilter = request.uri.queryParameters["contact"].map(String.init)
+            let includeArchivedRaw = request.uri.queryParameters["include_archived"].map(String.init)?.lowercased()
+            let includeArchived = includeArchivedRaw == "1" || includeArchivedRaw == "true"
             let contacts = try await core.contacts().filter { $0.status == .active }
             let contactsByID = Dictionary(uniqueKeysWithValues: contacts.map { ($0.id, $0) })
-            let allThreads = try await core.threads()
+            let allThreads = try await core.threads(includeArchived: includeArchived)
             let allRequests = try await core.requests(direction: nil, status: nil)
             var result: [LocalAPI.ThreadInfo] = []
             for thread in allThreads {
@@ -264,9 +267,24 @@ extension NodeHost {
         case (.post, "requests") where path.count == 3 && path.last == "cancel":
             return try await json(info(cancelOutgoing(path[1])))
         case (.get, "outgoing") where path.count == 1:
-            let outgoing = try await core.requests(direction: .outgoing, status: nil).prefix(50)
+            let contactFilter = request.uri.queryParameters["contact"].map(String.init)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let contacts = try await core.contacts()
+            let contactsByID = Dictionary(uniqueKeysWithValues: contacts.map { ($0.id, $0) })
+            let allOutgoing = try await core.requests(direction: .outgoing, status: nil)
+            let filtered: [CollabCore.Request]
+            if let contactFilter, !contactFilter.isEmpty {
+                filtered = allOutgoing.filter { q in
+                    guard let peer = contactsByID[q.contactID] else { return false }
+                    return peer.id == contactFilter
+                        || peer.displayName.caseInsensitiveCompare(contactFilter) == .orderedSame
+                        || peer.name.caseInsensitiveCompare(contactFilter) == .orderedSame
+                }
+            } else {
+                filtered = allOutgoing
+            }
             var items: [LocalAPI.RequestInfo] = []
-            for q in outgoing {
+            for q in filtered.prefix(50) {
                 if let item = try? await info(q) { items.append(item) }
             }
             return try json(items)

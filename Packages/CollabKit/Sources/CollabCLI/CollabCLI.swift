@@ -6,10 +6,11 @@ import Foundation
 ///
 ///   collab status
 ///   collab contacts [--json]
-///   collab ask <contact> <project> "<question>" [--session ID] [--wait SEC]
+///   collab ask <contact> [<project>] "<question>" [--thread ID] [--title TEXT] [--session ID] [--wait SEC]
 ///   collab get <request-id> [--wait SEC]
 ///   collab cancel <request-id>
 ///   collab incoming [--json]
+///   collab outgoing [--contact NAME] [--json]
 ///   collab reply <request-id> --answer "<md>" [--source path:a-b]...
 ///   collab mcp                     # stdio MCP server; one session ID per process
 ///
@@ -101,8 +102,8 @@ struct CollabCLI {
                 return items.map { "\($0.id) from \($0.from) — \($0.project) (\($0.projectPath))\n\($0.question)" }
                     .joined(separator: "\n\n")
             }
-        case .outgoing:
-            return try await output(client.outgoing(), args) { items in
+        case let .outgoing(contact):
+            return try await output(client.outgoing(contact: contact), args) { items in
                 if items.isEmpty { return "No outgoing requests." }
                 return items.map { item in
                     var block = ["\(item.id) to \(item.contact)\(item.project.isEmpty ? "" : " (\(item.project))") — \(item.status.rawValue)", "Q: \(item.question)"]

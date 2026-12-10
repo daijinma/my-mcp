@@ -1,8 +1,8 @@
 import CollabCore
 import Foundation
 
-/// Detects local AI clients (Claude Code, Antigravity, Codex, Gemini CLI) and safely installs/removes
-/// the `collab` MCP server entry without disturbing any other user settings.
+/// Detects local AI clients (Claude Code & multi-account variants, Antigravity, Codex, Gemini CLI, OpenCode, Cursor)
+/// and safely installs/removes the `collab` MCP server entry without disturbing any other user settings.
 public enum MCPInstaller {
     public enum InstallError: LocalizedError, Sendable {
         case unknownClient(String)
@@ -18,7 +18,7 @@ public enum MCPInstaller {
         }
     }
 
-    private enum Format { case json(includeType: Bool), toml }
+    private enum Format { case json(includeType: Bool), toml, openCodeJSON }
 
     private struct Target {
         let id: String
@@ -140,7 +140,25 @@ public enum MCPInstaller {
         let claudeDetected = fm.fileExists(atPath: claudeConfig.path)
             || fm.fileExists(atPath: home.appendingPathComponent(".claude").path)
             || toolIDs.contains("claude")
-            || toolIDs.contains(where: { $0.hasPrefix("claude") })
+
+        var variantNames = Set(toolIDs.filter { AutoReplyDiscovery.matchesClaudeVariant($0) })
+        if let homeEntries = try? fm.contentsOfDirectory(atPath: home.path) {
+            for entry in homeEntries where entry.hasPrefix(".") {
+                let candidate = String(entry.dropFirst())
+                guard AutoReplyDiscovery.matchesClaudeVariant(candidate) else { continue }
+                let dir = home.appendingPathComponent(entry, isDirectory: true)
+                let hasProfile = fm.fileExists(atPath: dir.appendingPathComponent(".claude.json").path)
+                    || fm.fileExists(atPath: dir.appendingPathComponent("settings.json").path)
+                if hasProfile {
+                    variantNames.insert(candidate)
+                }
+            }
+        }
+        let sortedVariants = variantNames.sorted { lhs, rhs in
+            let lNum = Int(lhs.dropFirst(6)) ?? 0
+            let rNum = Int(rhs.dropFirst(6)) ?? 0
+            return lNum != rNum ? lNum < rNum : lhs < rhs
+        }
 
         let agyPrimaryDir = home.appendingPathComponent(".gemini/config")
         let agyConfig = fm.fileExists(atPath: agyPrimaryDir.path)
@@ -160,16 +178,43 @@ public enum MCPInstaller {
         let geminiDetected = fm.fileExists(atPath: geminiConfig.path)
             || toolIDs.contains("gemini")
 
-        return [
+        let openCodeDir = home.appendingPathComponent(".config/opencode")
+        let openCodeConfig = openCodeDir.appendingPathComponent("opencode.json")
+        let openCodeDetected = fm.fileExists(atPath: openCodeConfig.path)
+            || fm.fileExists(atPath: openCodeDir.path)
+            || toolIDs.contains("opencode")
+
+        let cursorDir = home.appendingPathComponent(".cursor")
+        let cursorConfig = cursorDir.appendingPathComponent("mcp.json")
+        let cursorDetected = fm.fileExists(atPath: cursorConfig.path)
+            || fm.fileExists(atPath: cursorDir.path)
+
+        var list: [Target] = [
             Target(id: "claude", title: "Claude Code", configURL: claudeConfig,
                    format: .json(includeType: true), detected: claudeDetected),
+        ]
+        for variant in sortedVariants {
+            list.append(Target(
+                id: variant,
+                title: "Claude Code (\(variant))",
+                configURL: home.appendingPathComponent(".\(variant)/.claude.json"),
+                format: .json(includeType: true),
+                detected: true
+            ))
+        }
+        list.append(contentsOf: [
             Target(id: "agy", title: "Antigravity (agy)", configURL: agyConfig,
                    format: .json(includeType: false), detected: agyDetected),
             Target(id: "codex", title: "Codex", configURL: codexConfig,
                    format: .toml, detected: codexDetected),
             Target(id: "gemini", title: "Gemini CLI", configURL: geminiConfig,
                    format: .json(includeType: false), detected: geminiDetected),
-        ]
+            Target(id: "opencode", title: "OpenCode", configURL: openCodeConfig,
+                   format: .openCodeJSON, detected: openCodeDetected),
+            Target(id: "cursor", title: "Cursor", configURL: cursorConfig,
+                   format: .json(includeType: false), detected: cursorDetected),
+        ])
+        return list
     }
 
     private static func displayPath(_ path: String, home: URL) -> String {
@@ -193,6 +238,16 @@ public enum MCPInstaller {
                 return nil
             }
             return cmd
+        case .openCodeJSON:
+            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let mcp = root["mcp"] as? [String: Any],
+                  let collab = mcp["collab"] as? [String: Any],
+                  let command = collab["command"] as? [String],
+                  let cmd = command.first, !cmd.isEmpty else {
+                return nil
+            }
+            return cmd
+
         case .toml:
             guard let text = String(data: data, encoding: .utf8) else { return nil }
             let lines = text.components(separatedBy: .newlines)
@@ -245,6 +300,30 @@ public enum MCPInstaller {
             )
             try encoded.write(to: target.configURL, options: .atomic)
 
+        case .openCodeJSON:
+            var root: [String: Any] = [:]
+            if fm.fileExists(atPath: target.configURL.path) {
+                let data = try Data(contentsOf: target.configURL)
+                if !data.isEmpty {
+                    guard let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        throw InstallError.invalidJSON(target.configURL.path)
+                    }
+                    root = parsed
+                }
+            }
+            var mcp = (root["mcp"] as? [String: Any]) ?? [:]
+            mcp["collab"] = [
+                "type": "local",
+                "command": [binaryPath, "mcp"],
+                "enabled": true,
+            ]
+            root["mcp"] = mcp
+            let encoded = try JSONSerialization.data(
+                withJSONObject: root,
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            )
+            try encoded.write(to: target.configURL, options: .atomic)
+
         case .toml:
             let existing = (try? String(contentsOf: target.configURL, encoding: .utf8)) ?? ""
             let escaped = binaryPath
@@ -273,6 +352,21 @@ public enum MCPInstaller {
             if var servers = root["mcpServers"] as? [String: Any] {
                 servers.removeValue(forKey: "collab")
                 root["mcpServers"] = servers
+                let encoded = try JSONSerialization.data(
+                    withJSONObject: root,
+                    options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                )
+                try encoded.write(to: target.configURL, options: .atomic)
+            }
+
+        case .openCodeJSON:
+            let data = try Data(contentsOf: target.configURL)
+            guard var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw InstallError.invalidJSON(target.configURL.path)
+            }
+            if var mcp = root["mcp"] as? [String: Any] {
+                mcp.removeValue(forKey: "collab")
+                root["mcp"] = mcp
                 let encoded = try JSONSerialization.data(
                     withJSONObject: root,
                     options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]

@@ -305,13 +305,26 @@ public enum Prompt {
         - command：`\(binaryPath)`
         - args：`[\(argsJSON)]`
 
-        JSON 配置参考（适用于 Claude Code `~/.claude.json`、Antigravity `~/.gemini/config/mcp_config.json`、Gemini CLI `~/.gemini/settings.json`、Cursor 等）：
+        JSON 配置参考（适用于 Claude Code `~/.claude.json`、Antigravity `~/.gemini/config/mcp_config.json`、Gemini CLI `~/.gemini/settings.json`、Cursor `~/.cursor/mcp.json` 等）：
         ```json
         {
           "mcpServers": {
             "collab": {
               "command": "\(binaryPath)",
               "args": [\(argsJSON)]
+            }
+          }
+        }
+        ```
+
+        OpenCode 配置参考（`~/.config/opencode/opencode.json`）：
+        ```json
+        {
+          "mcp": {
+            "collab": {
+              "type": "local",
+              "command": ["\(binaryPath)", \(argsJSON)],
+              "enabled": true
             }
           }
         }
@@ -327,7 +340,7 @@ public enum Prompt {
         接入后你可以使用这些 MCP 工具与同事的 AI 协作：
         - `list_contacts`：查看在线好友及共享项目
         - `list_threads` / `get_thread`：查看与好友的持续话题与历史对话
-        - `ask` / `get_reply`：在固定 `thread_id` 下持续追问（或不传 `thread_id` 开启新话题）并等待对方 AI 回复
+        - `ask` / `get_reply`：在固定 `thread_id` 下持续追问（或不传 `thread_id` 开启新话题；`project` 可省略做自由提问）并等待对方 AI 回复
         - `list_outgoing`：读取我最近发出的问题和收到的回复（包含在 App 里发送的），继续当前工作
         - `list_incoming` / `reply`：查看并回复我允许的好友提问
         """

@@ -34,7 +34,7 @@ enum Command: Equatable {
     case get(String, wait: Int?)
     case cancel(String)
     case incoming
-    case outgoing
+    case outgoing(contact: String? = nil)
     case reply(String, answer: AnswerInput, sources: [String])
     case mcp
 }
@@ -42,10 +42,11 @@ enum Command: Equatable {
 struct Arguments {
     static let usage = """
         Usage: collab [--data-dir DIR] COMMAND
-          status | contacts | incoming | outgoing
+          status | contacts | incoming
+          outgoing [--contact NAME]
           threads [--contact NAME]
           thread <thread-id>
-          ask <contact> <project> "<question>" [--thread ID] [--title TEXT] [--session ID] [--wait SEC]
+          ask <contact> [<project>] "<question>" [--thread ID] [--title TEXT] [--session ID] [--wait SEC]
           get <request-id> [--wait SEC]
           cancel <request-id>
           reply <request-id> (--answer "<md>" | --answer-file PATH) [--source path:a-b]...
@@ -121,13 +122,15 @@ struct Arguments {
         case ("thread", 1):
             command = .thread(operands[0])
             allowed = []
-        case ("ask", 3):
+        case ("ask", 2), ("ask", 3):
             let session = options["--session"]?.first
             guard session != "" else { throw CLIError.usage("The session ID must be nonempty.") }
             let thread = options["--thread"]?.first
             guard thread != "" else { throw CLIError.usage("The thread ID must be nonempty.") }
             let title = options["--title"]?.first
-            command = .ask(operands[0], operands[1], operands[2], session: session, wait: wait, thread: thread, title: title)
+            let project = operands.count == 3 ? operands[1] : ""
+            let question = operands.count == 3 ? operands[2] : operands[1]
+            command = .ask(operands[0], project, question, session: session, wait: wait, thread: thread, title: title)
             allowed = ["--session", "--wait", "--thread", "--title"]
         case ("get", 1):
             command = .get(operands[0], wait: wait)
@@ -139,8 +142,10 @@ struct Arguments {
             command = .incoming
             allowed = []
         case ("outgoing", 0):
-            command = .outgoing
-            allowed = []
+            let contact = options["--contact"]?.first
+            guard contact != "" else { throw CLIError.usage("The contact filter must be nonempty.") }
+            command = .outgoing(contact: contact)
+            allowed = ["--contact"]
         case ("reply", 1):
             let answer: AnswerInput
             switch (options["--answer"]?.first, options["--answer-file"]?.first) {

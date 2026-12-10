@@ -109,6 +109,38 @@ public struct ReplyDefaults: Codable, Equatable, Sendable {
     }
 }
 
+/// Persisted identity & network settings for the node (port, advertised host, extra allowed CIDRs).
+public struct NetworkSettings: Codable, Equatable, Sendable {
+    public var nodeName: String?
+    public var peerPort: Int
+    public var extraAllowedRanges: [String]
+    public var advertisedHost: String?
+
+    public init(
+        nodeName: String? = nil,
+        peerPort: Int = 7443,
+        extraAllowedRanges: [String] = [],
+        advertisedHost: String? = nil
+    ) {
+        self.nodeName = nodeName
+        self.peerPort = peerPort
+        self.extraAllowedRanges = extraAllowedRanges
+        self.advertisedHost = advertisedHost
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case nodeName, peerPort, extraAllowedRanges, advertisedHost
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nodeName = try c.decodeIfPresent(String.self, forKey: .nodeName)
+        peerPort = try c.decodeIfPresent(Int.self, forKey: .peerPort) ?? 7443
+        extraAllowedRanges = try c.decodeIfPresent([String].self, forKey: .extraAllowedRanges) ?? []
+        advertisedHost = try c.decodeIfPresent(String.self, forKey: .advertisedHost)
+    }
+}
+
 public enum CollabError: Error, Codable, Equatable, Sendable {
     case notPaired, outOfScope, staleDraft, expired, revoked
     case rateLimited, payloadTooLarge, peerUnreachable

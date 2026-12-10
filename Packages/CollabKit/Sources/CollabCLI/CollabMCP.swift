@@ -20,6 +20,7 @@ struct CollabMCP: Sendable {
             "List ongoing persistent conversation threads with friends (each thread has a fixed thread_id shared by both sides and a dedicated AI session).",
             properties: [
                 "contact": string,
+                "include_archived": ["type": "boolean", "default": false],
                 "limit": ["type": "integer", "minimum": 1, "maximum": 50, "default": 20]
             ]
         ),
@@ -31,15 +32,15 @@ struct CollabMCP: Sendable {
         ),
         tool(
             "ask",
-            "Ask a teammate through MyMCP. Pass thread_id from a previous ask or list_threads to continue in the same fixed session on both sides; omit thread_id to start a new topic. Call get_reply for the answer.",
+            "Ask a teammate through MyMCP. `project` is optional (omit or pass empty string for a general question). Pass thread_id from a previous ask or list_threads to continue in the same fixed session on both sides; omit thread_id to start a new topic. Call get_reply for the answer.",
             properties: [
                 "contact": string,
-                "project": string,
+                "project": ["type": "string", "description": "Optional shared project name. Omit or pass empty string for a general question."],
                 "question": string,
                 "thread_id": string,
                 "title": string
             ],
-            required: ["contact", "project", "question"]
+            required: ["contact", "question"]
         ),
         tool(
             "get_reply",
@@ -106,6 +107,13 @@ struct CollabMCP: Sendable {
                     }
                     if !filter.isEmpty { contactFilter = filter }
                 }
+                var includeArchived = false
+                if let value = args["include_archived"] {
+                    guard let flag = value.boolValue else {
+                        throw CLIError.usage("include_archived must be a boolean.")
+                    }
+                    includeArchived = flag
+                }
                 var limit = 20
                 if let value = args["limit"] {
                     guard let n = value.intValue, (1...50).contains(n) else {
@@ -113,7 +121,7 @@ struct CollabMCP: Sendable {
                     }
                     limit = n
                 }
-                let items = try await client().threads(contact: contactFilter).value
+                let items = try await client().threads(contact: contactFilter, includeArchived: includeArchived).value
                 return try success(Array(items.prefix(limit)))
             case "get_thread":
                 let id = try requiredString("thread_id", in: args)
@@ -167,14 +175,13 @@ struct CollabMCP: Sendable {
                 let id = try requiredString("request_id", in: args)
                 return try await success(RequestResult(status: client().cancel(id).value.status))
             case "list_outgoing":
-                var items = try await client().outgoing().value
+                var contactFilter: String?
                 if let contact = args["contact"] {
                     guard let filter = contact.stringValue else {
                         throw CLIError.usage("contact must be a string.")
                     }
-                    if !filter.isEmpty {
-                        items = items.filter { $0.contact.caseInsensitiveCompare(filter) == .orderedSame }
-                    }
+                    let trimmed = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { contactFilter = trimmed }
                 }
                 var limit = 20
                 if let value = args["limit"] {
@@ -183,6 +190,7 @@ struct CollabMCP: Sendable {
                     }
                     limit = n
                 }
+                let items = try await client().outgoing(contact: contactFilter).value
                 return try success(Array(items.prefix(limit)))
             case "list_incoming":
                 return try await success(client().incoming().value)

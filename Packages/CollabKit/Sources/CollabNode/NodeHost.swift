@@ -216,6 +216,7 @@ public actor NodeHost {
         isRunning = false
         if localToken != nil { try? FileManager.default.removeItem(at: config.dataDir.appendingPathComponent(LocalAPI.configFile)) }
         localToken = nil
+        await stopAllAutoReplies()
         loop?.cancel()
         let active = Array(operations.values)
         for operation in active { operation.cancel() }
@@ -275,6 +276,38 @@ public actor NodeHost {
         let contact = try await contact(contactID)
         try await core.removeFriend(contactID)
         known.remove(contact.nodeID)
+        for prefix in ["ticket.", "offer.", "peer-token.", "deliver-token."] { try secrets.delete(prefix + contactID) }
+        changed()
+    }
+
+    public func deleteFriend(_ contactID: String) async throws {
+        let contact = try await contact(contactID)
+        operations["friend." + contact.nodeID]?.cancel()
+        let revokedIDs = try await core.deleteContact(contactID)
+        cancelAutoReplies(for: revokedIDs)
+        known.remove(contact.nodeID)
+        lastRefresh[contactID] = nil
+        for prefix in ["ticket.", "offer.", "peer-token.", "deliver-token."] { try secrets.delete(prefix + contactID) }
+        changed()
+    }
+
+    public func blockFriend(_ contactID: String) async throws {
+        let contact = try await contact(contactID)
+        operations["friend." + contact.nodeID]?.cancel()
+        let revokedIDs = try await core.blockContact(contactID)
+        cancelAutoReplies(for: revokedIDs)
+        known.insert(contact.nodeID)
+        lastRefresh[contactID] = nil
+        for prefix in ["ticket.", "offer.", "peer-token.", "deliver-token."] { try secrets.delete(prefix + contactID) }
+        changed()
+    }
+
+    public func unblockFriend(_ contactID: String) async throws {
+        let contact = try await contact(contactID)
+        guard contact.status == .blocked else { throw CollabError.notPaired }
+        try await core.unblockContact(contactID)
+        known.remove(contact.nodeID)
+        lastRefresh[contactID] = nil
         for prefix in ["ticket.", "offer.", "peer-token.", "deliver-token."] { try secrets.delete(prefix + contactID) }
         changed()
     }

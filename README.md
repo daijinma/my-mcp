@@ -24,7 +24,7 @@ The app checks for new releases at launch and once a day; click 更新 to instal
 
 ## Limits
 
-- macOS 14+. Both sides run the app. LAN / VPN only — a sleeping or offline Mac cannot receive questions.
+- macOS 14+. Both sides run the app. LAN / VPN only (RFC 1918 + Tailscale `100.64.0.0/10` by default; extra CIDRs configurable in Settings) — a sleeping or offline Mac cannot receive questions.
 - Answers rely on the local AI CLI's own read-only mode; the app checks the output, it cannot sandbox the CLI.
 
 ## Build

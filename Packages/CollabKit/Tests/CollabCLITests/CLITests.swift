@@ -13,13 +13,16 @@ import Testing
             == .ask("Sam", "demo", "Why?", session: "one", wait: 120))
         #expect(try Arguments(["ask", "Sam", "demo", "Why?", "--thread", "t-1", "--title", "Auth topic"]).command
             == .ask("Sam", "demo", "Why?", session: nil, wait: nil, thread: "t-1", title: "Auth topic"))
+        #expect(try Arguments(["ask", "Sam", "Free question?"]).command
+            == .ask("Sam", "", "Free question?", session: nil, wait: nil))
         #expect(try Arguments(["threads", "--contact", "Sam", "--json"]).command == .threads(contact: "Sam"))
         #expect(try Arguments(["thread", "t-1"]).command == .thread("t-1"))
         #expect(try Arguments(["get", "r1"]).command == .get("r1", wait: nil))
         #expect(try Arguments(["get", "r1", "--wait", "0"]).command == .get("r1", wait: 0))
         #expect(try Arguments(["cancel", "r1"]).command == .cancel("r1"))
         #expect(try Arguments(["incoming", "--json"]).command == .incoming)
-        #expect(try Arguments(["outgoing", "--json"]).command == .outgoing)
+        #expect(try Arguments(["outgoing", "--json"]).command == .outgoing(contact: nil))
+        #expect(try Arguments(["outgoing", "--contact", "Sam", "--json"]).command == .outgoing(contact: "Sam"))
         #expect(try Arguments(["reply", "r1", "--answer", "yes", "--source", "a:1", "--source", "b:2-3"]).command
             == .reply("r1", answer: .literal("yes"), sources: ["a:1", "b:2-3"]))
         #expect(try Arguments(["reply", "r1", "--answer", "-"]).command == .reply("r1", answer: .stdin, sources: []))
@@ -153,7 +156,7 @@ import Testing
     @Test func toolSchemas() {
         let required: [String: [Value]] = [
             "list_contacts": [], "list_threads": [], "get_thread": ["thread_id"],
-            "ask": ["contact", "project", "question"], "get_reply": ["request_id"],
+            "ask": ["contact", "question"], "get_reply": ["request_id"],
             "cancel": ["request_id"], "list_outgoing": [], "list_incoming": [], "reply": ["request_id", "answer", "sources"]
         ]
         #expect(CollabMCP.tools.count == required.count)
@@ -166,16 +169,20 @@ import Testing
         let client = stub { request in
             switch request.url?.relativePath {
             case "/contacts", "/incoming", "/threads":
+                if request.url?.relativePath == "/threads",
+                   let query = request.url?.query, query.contains("include_archived=1") {
+                    #expect(query.contains("contact=Sam"))
+                }
                 return "[]"
             case "/threads/t-1":
                 return Self.threadDetailJSON
             case "/outgoing":
+                #expect(request.url?.query == "contact=Sam")
                 return "[\(Self.requestJSON)]"
             case "/ask":
                 let body = try LocalAPI.decoder.decode(LocalAPI.AskBody.self, from: #require(request.httpBody))
                 #expect(body.sessionId == "mcp-test")
                 #expect(body.contact == "Sam")
-                #expect(body.project == "demo")
                 #expect(body.question == "Why?")
                 #expect(body.threadId != nil && !body.threadId!.isEmpty)
                 return Self.requestJSON
@@ -197,9 +204,11 @@ import Testing
         let mcp = CollabMCP(sessionID: "mcp-test") { client }
         let cases: [(String, [String: Value], Value)] = [
             ("list_contacts", [:], []),
-            ("list_threads", ["contact": "Sam", "limit": 5], []),
+            ("list_threads", ["contact": "Sam", "include_archived": true, "limit": 5], []),
             ("get_thread", ["thread_id": "t-1"], try JSONDecoder().decode(Value.self, from: Data(Self.threadDetailJSON.utf8))),
             ("ask", ["contact": "Sam", "project": "demo", "question": "Why?", "thread_id": "t-1"],
+             ["request_id": "r1", "status": "sent", "thread_id": "t-1"]),
+            ("ask", ["contact": "Sam", "question": "Why?", "thread_id": "t-1"],
              ["request_id": "r1", "status": "sent", "thread_id": "t-1"]),
             ("get_reply", ["request_id": "r1"],
              ["status": "sent", "thread_id": "t-1", "answer": "yes", "sources": ["a.swift:1-2"]]),

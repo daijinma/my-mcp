@@ -21,6 +21,23 @@ public extension InboxModel {
         contacts.filter { $0.status == .requested }
     }
 
+    var blockedContacts: [Contact] {
+        contacts.filter { $0.status == .blocked }
+    }
+
+    var archivedThreads: [ConversationThread] {
+        threads
+            .filter { $0.status == .archived }
+            .sorted { lhs, rhs in
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                return lhs.id > rhs.id
+            }
+    }
+
+    func archivedThreads(for contactID: String) -> [ConversationThread] {
+        archivedThreads.filter { $0.contactID == contactID }
+    }
+
     func activeSessionGrants(for contactID: String, now: Date = Date()) -> [Grant] {
         sessions.filter {
             $0.contactID == contactID
@@ -120,12 +137,13 @@ public extension InboxModel {
             folderPath: "/Users/liming/workspace/company/billing-service",
             permission: .askEvery
         )
+        model.networkSettings = NetworkSettings(nodeName: "李明", peerPort: 7443)
         model.collabBinaryPath = "/Users/liming/.local/bin/collab"
         model.mcpClients = [
             MCPClientStatus(id: "claude", title: "Claude Code", configPath: "~/.claude.json", detected: true, installed: true, commandPath: "/Users/liming/.local/bin/collab"),
             MCPClientStatus(id: "agy", title: "Antigravity (agy)", configPath: "~/.gemini/config/mcp_config.json", detected: true, installed: true, commandPath: "/Users/liming/.local/bin/collab"),
             MCPClientStatus(id: "codex", title: "Codex", configPath: "~/.codex/config.toml", detected: true, installed: false),
-            MCPClientStatus(id: "gemini", title: "Gemini CLI", configPath: "~/.gemini/settings.json", detected: false, installed: false),
+            MCPClientStatus(id: "opencode", title: "OpenCode", configPath: "~/.config/opencode/opencode.json", detected: true, installed: true, commandPath: "/Users/liming/.local/bin/collab"),
         ]
 
         model.contacts = [
@@ -254,6 +272,15 @@ public extension InboxModel {
                 aiSessionSyncedAt: now.addingTimeInterval(-4 * 60),
                 createdAt: now.addingTimeInterval(-70 * 60),
                 updatedAt: now.addingTimeInterval(-3 * 60)
+            ),
+            ConversationThread(
+                id: "t-linxi-old-mq",
+                contactID: "c-linxi",
+                title: "消息队列死信重试配置",
+                project: "auth-gateway",
+                status: .archived,
+                createdAt: now.addingTimeInterval(-2 * 86_400),
+                updatedAt: now.addingTimeInterval(-86_400)
             ),
         ]
 
@@ -517,6 +544,12 @@ public extension InboxModel {
             self.threads[idx].status = .archived
         }
 
+        actions.unarchiveThread = { [weak self] threadID in
+            guard let self, let idx = self.threads.firstIndex(where: { $0.id == threadID }) else { return }
+            self.threads[idx].status = .active
+            self.pendingSelection = .thread(contactID: self.threads[idx].contactID, threadID: threadID)
+        }
+
         actions.markThreadRead = { [weak self] contactID, threadID in
             guard let self else { return }
             let ids = self.outgoing.filter { $0.contactID == contactID && $0.threadID == threadID }.map(\.id)
@@ -559,6 +592,13 @@ public extension InboxModel {
 
         actions.ask = { [weak self] contactID, project, question in
             self?.actions.askInThread(contactID, self?.preferredThread(for: contactID)?.id, project, question)
+        }
+
+        actions.cancelOutgoing = { [weak self] requestID in
+            guard let self, let idx = self.outgoing.firstIndex(where: { $0.id == requestID }) else { return }
+            if !self.outgoing[idx].status.isTerminal {
+                self.outgoing[idx].status = .cancelled
+            }
         }
 
         actions.setReplyDefaults = { [weak self] defaults in
@@ -661,6 +701,26 @@ public extension InboxModel {
             self.contacts.removeAll { $0.id == contactID }
         }
 
+        actions.deleteFriend = { [weak self] contactID in
+            guard let self else { return }
+            self.contacts.removeAll { $0.id == contactID }
+            self.threads.removeAll { $0.contactID == contactID }
+            self.incoming.removeAll { $0.contactID == contactID }
+            self.outgoing.removeAll { $0.contactID == contactID }
+            self.sessions.removeAll { $0.contactID == contactID }
+        }
+
+        actions.blockFriend = { [weak self] contactID in
+            guard let self, let idx = self.contacts.firstIndex(where: { $0.id == contactID }) else { return }
+            self.contacts[idx].status = .blocked
+            self.sessions.removeAll { $0.contactID == contactID }
+        }
+
+        actions.unblockFriend = { [weak self] contactID in
+            guard let self else { return }
+            self.contacts.removeAll { $0.id == contactID && $0.status == .blocked }
+        }
+
         actions.addNearby = { [weak self] peer in
             guard let self else { return }
             self.nearby.removeAll { $0.id == peer.id }
@@ -725,6 +785,23 @@ public extension InboxModel {
         actions.setProjectExposed = { [weak self] projectID, exposed in
             guard let self, let idx = self.projects.firstIndex(where: { $0.id == projectID }) else { return }
             self.projects[idx].exposed = exposed
+        }
+
+        actions.updateProject = { [weak self] project in
+            guard let self, let idx = self.projects.firstIndex(where: { $0.id == project.id }) else { return }
+            self.projects[idx] = project
+        }
+
+        actions.deleteProject = { [weak self] projectID in
+            self?.projects.removeAll { $0.id == projectID }
+        }
+
+        actions.saveNetworkSettings = { [weak self] settings in
+            guard let self else { return }
+            self.networkSettings = settings
+            if let name = settings.nodeName, !name.isEmpty {
+                self.myName = name
+            }
         }
 
         actions.setServiceRunning = { [weak self] running in

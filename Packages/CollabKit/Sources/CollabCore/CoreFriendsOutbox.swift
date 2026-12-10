@@ -64,6 +64,100 @@ extension Core {
         }
     }
 
+    /// Removes a contact of any status along with its dependent threads, requests, drafts, replies, and grants.
+    /// Returns non-terminal incoming request IDs so the caller can terminate any running auto-reply subprocesses.
+    @discardableResult
+    public func deleteContact(_ contactID: String) throws -> [String] {
+        let now = clock()
+        return try store.db.write { db in
+            guard let contact = try Contact.fetchOne(db, key: contactID) else { throw CollabError.notFound }
+            let revokedIDs = try removeContactData(db, contact: contact)
+            try audit(db, at: now, actor: "owner", kind: "contactDeleted",
+                      detail: ["contactID": contactID, "nodeID": contact.nodeID])
+            return revokedIDs
+        }
+    }
+
+    /// Blocks a contact: invalidates inbound bearer tokens, revokes all active grants and non-terminal incoming
+    /// requests, and keeps a `.blocked` row so future friend requests from this fingerprint are rejected.
+    @discardableResult
+    public func blockContact(_ contactID: String) throws -> [String] {
+        let now = clock()
+        return try store.db.write { db in
+            guard var contact = try Contact.fetchOne(db, key: contactID) else { throw CollabError.notFound }
+            if contact.status != .blocked {
+                contact.status = .blocked
+                try contact.update(db)
+            }
+            try db.execute(sql: "UPDATE contacts SET inbound_token_hash = NULL WHERE id = ?", arguments: [contactID])
+            try db.execute(
+                sql: "UPDATE grants SET revoked_at = ? WHERE contact_id = ? AND revoked_at IS NULL",
+                arguments: [now.timeIntervalSinceReferenceDate, contactID]
+            )
+            let pendingIncoming = try Request
+                .filter(Column("contact_id") == contactID && Column("direction") == Direction.incoming.rawValue)
+                .filter(RequestStatus.allCases.filter { !$0.isTerminal }.map(\.rawValue).contains(Column("status")))
+                .order(Column("created_at"), Column("id"))
+                .fetchAll(db)
+            var revokedIDs: [String] = []
+            for var req in pendingIncoming {
+                let from = req.status
+                req.status = try StateMachine.apply(.revoke, to: from)
+                try req.update(db)
+                try audit(db, at: now, actor: "owner", requestID: req.id, kind: RequestEvent.revoke.name,
+                          detail: ["from": from.rawValue, "to": req.status.rawValue])
+                revokedIDs.append(req.id)
+            }
+            try audit(db, at: now, actor: "owner", kind: "contactBlocked",
+                      detail: ["contactID": contactID, "nodeID": contact.nodeID])
+            return revokedIDs
+        }
+    }
+
+    /// Unblocks a previously blocked contact by removing the blocked record and its stale history so they can pair again.
+    public func unblockContact(_ contactID: String) throws {
+        let now = clock()
+        try store.db.write { db in
+            guard let contact = try Contact.fetchOne(db, key: contactID) else { throw CollabError.notFound }
+            guard contact.status == .blocked else { throw CollabError.notPaired }
+            _ = try removeContactData(db, contact: contact)
+            try audit(db, at: now, actor: "owner", kind: "contactUnblocked",
+                      detail: ["contactID": contactID, "nodeID": contact.nodeID])
+        }
+    }
+
+    private func removeContactData(_ db: Database, contact: Contact) throws -> [String] {
+        let nonTerminalStatuses = RequestStatus.allCases.filter { !$0.isTerminal }.map(\.rawValue)
+        let activeIncoming = try Request
+            .filter(Column("contact_id") == contact.id && Column("direction") == Direction.incoming.rawValue)
+            .filter(nonTerminalStatuses.contains(Column("status")))
+            .order(Column("created_at"), Column("id"))
+            .fetchAll(db)
+        let revokedIDs = activeIncoming.map(\.id)
+
+        // Break circular FK between `requests.grant_id` and `grants.request_id` before deleting.
+        try db.execute(sql: "UPDATE requests SET grant_id = NULL WHERE contact_id = ?", arguments: [contact.id])
+        try db.execute(sql: "UPDATE grants SET request_id = NULL WHERE contact_id = ?", arguments: [contact.id])
+        try db.execute(
+            sql: "UPDATE approvals SET grant_id = NULL WHERE grant_id IN (SELECT id FROM grants WHERE contact_id = ?)",
+            arguments: [contact.id]
+        )
+        try db.execute(
+            sql: "DELETE FROM drafts WHERE request_id IN (SELECT id FROM requests WHERE contact_id = ?)",
+            arguments: [contact.id]
+        )
+        try db.execute(
+            sql: "DELETE FROM replies WHERE request_id IN (SELECT id FROM requests WHERE contact_id = ?)",
+            arguments: [contact.id]
+        )
+        try db.execute(sql: "DELETE FROM grants WHERE contact_id = ?", arguments: [contact.id])
+        try db.execute(sql: "DELETE FROM requests WHERE contact_id = ?", arguments: [contact.id])
+        try db.execute(sql: "DELETE FROM topics WHERE contact_id = ?", arguments: [contact.id])
+        try db.execute(sql: "DELETE FROM threads WHERE contact_id = ?", arguments: [contact.id])
+        try contact.delete(db)
+        return revokedIDs
+    }
+
     /// I am adding someone. Creates Contact(status: .requested) and returns the token THEY will use to call me
     /// (hash stored). Existing contact with this fingerprint → returns it with a rotated token.
     public func addRequestedFriend(name: String, address: String, fingerprint: String) throws -> (Contact, String) {

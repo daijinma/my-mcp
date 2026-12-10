@@ -50,6 +50,16 @@ public actor Core {
         }
     }
 
+    public func deleteProject(_ projectID: String) throws {
+        let now = clock()
+        try store.db.write { db in
+            guard let project = try Project.fetchOne(db, key: projectID) else { throw CollabError.notFound }
+            try project.delete(db)
+            try audit(db, at: now, actor: "owner", kind: "projectDeleted",
+                      detail: ["projectID": projectID, "name": project.name])
+        }
+    }
+
     public func contacts() throws -> [Contact] {
         try store.db.read { try Contact.order(Column("name"), Column("id")).fetchAll($0) }
     }
